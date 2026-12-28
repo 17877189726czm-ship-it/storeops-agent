@@ -93,8 +93,7 @@ def setup_user(password, check):
         return account.id
 
 
-@contextmanager
-def gateway(reader, cloud):
+def gateway_config(cloud):
     key = secrets.token_hex(32)
     users = {"check17c": "store:S0145"}
     config = {}
@@ -107,6 +106,12 @@ def gateway(reader, cloud):
             key == dotenv_values(ROOT / f, interpolate=False).get("WORKFLOW_TOOLS_KEY")
             for f in (".env", ".env.dify-health", ".env.dify-metrics")):
             raise RuntimeError("请检查 14E 独立令牌及 S0145 用户映射")
+    return key, users, config
+
+
+@contextmanager
+def gateway(reader, cloud):
+    key, users, config = gateway_config(cloud)
     env = dict(os.environ, MYSQL_USER="read17c", MYSQL_PASSWORD=reader, REDIS_URL="",
                DIFY_CHATFLOW_KEY="", WORKFLOW_TOOLS_KEY=key, WORKFLOW_DIFY_USERS=json.dumps(users),
                WORKFLOW_SCOPE="region:华东", DIFY_BASE_URL="https://api.dify.ai/v1",
@@ -135,13 +140,13 @@ def gateway(reader, cloud):
         proc.wait(timeout=10)
 
 
-def main():
+def main(argv=None, *, serve=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mysqld", type=Path, default=Path("D:/musql/bin/mysqld.exe"))
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--check", action="store_true")
     modes.add_argument("--cloud", action="store_true")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if not args.check and not sys.stdout.isatty():
         sys.exit("请在交互终端启动以保护临时密码")
     if not __debug__:
@@ -179,7 +184,11 @@ def main():
                     worker.add_job(tick, "interval", seconds=15, max_instances=1, coalesce=True)
                     worker.start()
                     try:
-                        uvicorn.run("app.main:app", host=HOST, port=8017, access_log=False)
+                        if serve is None:
+                            uvicorn.run("app.main:app", host=HOST, port=8017, access_log=False)
+                        else:
+                            serve(uvicorn.Server(uvicorn.Config("app.main:app", host=HOST, port=8017,
+                                                               access_log=False)))
                     finally:
                         worker.shutdown()
         finally:

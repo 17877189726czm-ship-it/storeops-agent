@@ -157,6 +157,22 @@ def record(folder, previous, checks, now, mode):
     return state
 
 
+def watch_locked(folder, mode, stop=None):
+    """调用者持有目录锁。支持由服务管理器中断巡检间隔。"""
+    path = folder/"status.json"
+    state = json.loads(path.read_text(encoding="utf8")) if path.exists() else {}
+    while stop is None or not stop.is_set():
+        checks = probe()
+        state = record(folder,state,checks,int(time.time()),mode)
+        if mode == "once":
+            return int(any(r["state"]!="ok" for r in state["rows"].values()))
+        if stop is None:
+            time.sleep(INTERVAL)
+        else:
+            stop.wait(INTERVAL)
+    return 0
+
+
 def run(mode, folder=OUT):
     demo = mode == "demo"
     folder = folder/"demo" if demo else folder
@@ -169,14 +185,7 @@ def run(mode, folder=OUT):
                 checks = {name:dict(ok=ok or name!="网关 8018",ms=1) for name in SERVICES}
                 state = record(folder,state,checks,int(time.time())-(5-i)*INTERVAL,mode)
             return 0
-        path = folder/"status.json"
-        state = json.loads(path.read_text(encoding="utf8")) if path.exists() else {}
-        while True:
-            checks = probe()
-            state = record(folder,state,checks,int(time.time()),mode)
-            if mode == "once":
-                return int(any(r["state"]!="ok" for r in state["rows"].values()))
-            time.sleep(INTERVAL)
+        return watch_locked(folder, mode)
 
 
 if __name__ == "__main__":

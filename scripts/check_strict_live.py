@@ -96,4 +96,4 @@ def run(public=False, *, phase17c=False):
 
 
 if __name__ == "__main__":
-    run("--public" in sys.argv)
+    run("--public" in sys.argv, phase17c="--phase17c" in sys.argv)

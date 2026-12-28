@@ -55,6 +55,11 @@ def main():
         check_strict_live.run(phase17c=True)
     else:
         check_local()
+    cmd, env = agent_config(phase17c)
+    return run_agent(cmd, env, phase17c)
+
+
+def agent_config(phase17c):
     env = os.environ.copy()
     # Use the agent's direct connection. Keep the parent shell and HTTP client unchanged.
     for name in list(env):
@@ -71,6 +76,10 @@ def main():
     exe = ROOT / "data/ngrok/ngrok.exe"
     cmd = [str(exe), "http", "http://127.0.0.1:8018" if phase17c else "http://127.0.0.1:8013", "--inspect=false",
            "--log=stdout", "--log-format=json"]
+    return cmd, env
+
+
+def run_agent(cmd, env, phase17c):
     with subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                           text=True, encoding="utf-8", errors="replace") as proc:
         try:
