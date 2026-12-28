@@ -1,5 +1,9 @@
 # StoreOps Agent · 连锁餐饮门店经营智能体
 
+[下载 v1.0.0](https://github.com/17877189726czm-ship-it/storeops-agent/releases/tag/v1.0.0) · [版本记录](CHANGELOG.md) · [下载校验与安装](PHASE20C.md)
+
+请下载发行页的 `StoreOps-*.zip` 和同名 `.sha256` 文件。需要 Python 环境，首次使用建议选择离线演示。私有仓库仅向已授权的成员提供下载。
+
 Windows 快速启动见 [20B 部署与安全停止](PHASE20B.md)。安装依赖后双击 `StoreOps-Local.cmd` 体验本地版。已配置 17C 的电脑可用 `StoreOps-Cloud.cmd`，会开启 ngrok 公网隧道。查看状态用 `StoreOps-Status.cmd`，结束本次启动用 `StoreOps-Stop.cmd`。
 
 店长想知道午高峰该安排多少人，区域运营想找出营业额下滑的门店。这个项目用同一套经营指标支持两类用户，从查询数据、分析异常，到排班和复盘。

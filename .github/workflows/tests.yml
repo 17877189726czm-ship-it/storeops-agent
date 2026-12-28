@@ -28,3 +28,44 @@ jobs:
           node --test @tests
       - name: Offline business quality checks
         run: python scripts/eval_phase18.py
+  release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && github.event.repository.private
+    needs: pytest
+    runs-on: windows-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+          cache: pip
+      - run: python -m pip install -r requirements.txt
+      - name: Verify extracted source package
+        run: python scripts/package_release.py
+      - name: Verify draft assets and publish
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $tag = $env:GITHUB_REF_NAME
+          if ($tag -cnotmatch '^v[0-9]+\.[0-9]+\.[0-9]+$') { throw 'Invalid release tag' }
+          $zip = Get-Item "data/releases/StoreOps-$($env:GITHUB_SHA.Substring(0,10)).zip"
+          $checksum = "$($zip.FullName).sha256"
+          $expected = (Get-FileHash $zip.FullName -Algorithm SHA256).Hash
+          if ($expected -ne ((Get-Content $checksum) -split ' ')[0]) { throw 'Local digest mismatch' }
+          gh release create $tag $zip.FullName $checksum --verify-tag --draft --title "StoreOps Agent $tag" --notes-file CHANGELOG.md
+          $dest = Join-Path $env:RUNNER_TEMP 'verify-download'
+          gh release download $tag --dir $dest
+          foreach ($file in @($zip.FullName, $checksum)) {
+            $copy = Join-Path $dest (Split-Path $file -Leaf)
+            if ((Get-FileHash $copy).Hash -ne (Get-FileHash $file).Hash) { throw 'Remote asset mismatch' }
+          }
+          gh release edit $tag --draft=false
