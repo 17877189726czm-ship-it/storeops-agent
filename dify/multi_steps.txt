@@ -1,0 +1,55 @@
+def main(status, message, plan):
+    def fail(msg):
+        return dict(status="stop", message=msg, answer="", store_id="")
+
+    if status != "ok":
+        return fail(message or "未获得有效任务计划。")
+    try:
+        p = json.loads(plan)
+        tasks = p["tasks"]
+        store = p["store_id"]
+        sections = []
+        if "metric_rank" in tasks:
+            if (p["role"] != "ops" or p["scope_type"] not in ("region", "group")
+                    or p.get("permission_conflict") is not False
+                    or (p["scope_type"] == "region" and p["scope_value"].strip() not in ("华东", "华东区"))
+                    or (p["scope_type"] == "group" and p.get("region") not in ("华东", "华东区"))):
+                return fail("无法执行区域排名。")
+            rows = []
+            for code, (base, now) in STORES.items():
+                old, new = base[1] * base[2], now[1] * now[2]
+                if old > 0 and new < old:
+                    rows.append(((old-new)/old, code, old, new))
+            if not rows:
+                return fail("没有营业额下降的门店，未执行后续任务。")
+            drop, store, old, new = max(rows)
+            if sum(r[0] == drop for r in rows) > 1:
+                return fail("多店降幅并列，请指定门店再执行后续任务。")
+            sections.append(f"### 营业额降幅排名\n\n{CUTOFF} 华东区 {len(STORES)} 家模拟门店中，"
+                            f"**{store}** 较前四个同星期几均值下降 **{drop:.1%}**"
+                            f"（{old:,} 元 → {new:,} 元），降幅最大。")
+        for task in tasks:
+            if task == "metric_rank":
+                continue
+            item = dict(p, intent=task, tasks=[task], store_id=store)
+            raw = json.dumps(item, ensure_ascii=False)
+            if task == "diagnose":
+                response = diagnose(raw)
+                body = json.loads(response["body"])
+                if response["status_code"] != 200:
+                    return fail(body["detail"])
+                sections.append("### 异常诊断\n\n" + body["data"]["answer_md"])
+            elif task in ("schedule", "inventory"):
+                run, parse, title = ((schedule, parse_schedule, "排班建议") if task == "schedule"
+                                     else (inventory, parse_inventory, "备货建议"))
+                out = parse(**run(raw))
+                if out["status"] != "ok":
+                    return fail(out["message"])
+                sections.append("### " + title + "\n\n" + out["answer"])
+            else:
+                return fail("暂不支持该任务组合。")
+        if not sections:
+            return fail("任务列表为空。")
+        return dict(status="ok", answer="\n\n".join(sections), store_id=store, message="")
+    except (ValueError, KeyError, AttributeError, TypeError, OverflowError):
+        return fail("任务计划或子任务返回异常，请检查 11A 输出。")

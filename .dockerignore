@@ -1,0 +1,17 @@
+.git
+.idea
+.venv
+venv
+__pycache__
+*.pyc
+.pytest_cache
+data/
+tests
+.workbuddy
+backups/
+eval/reports/
+eval/latest*.json
+*.log
+.env
+.env.*
+!.env.example

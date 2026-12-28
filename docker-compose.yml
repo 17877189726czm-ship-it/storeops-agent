@@ -1,0 +1,92 @@
+# 门店经营智能体 · 一键启动（应用 + MySQL 8.4 + Redis 7）
+# 用法：
+#   1) cp .env.example .env（可留空，Dify/通义千问/企业微信不配也能跑：规则兜底 + 模拟推送）
+#   2) docker compose up -d --build
+#   3) 打开 http://127.0.0.1:8000
+services:
+  app:
+    build: .
+    container_name: store-ops-app
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8000:8000"
+    environment:
+      HOST: 0.0.0.0
+      PORT: 8000
+      TZ: Asia/Shanghai
+      # ---- 数据层：强制走 compose 内的 MySQL ----
+      DB_BACKEND: mysql
+      MYSQL_HOST: mysql
+      MYSQL_PORT: 3306
+      MYSQL_USER: storeops
+      MYSQL_PASSWORD: storeops_pwd
+      MYSQL_DB: store_ops_demo
+      MYSQL_POOL_SIZE: ${MYSQL_POOL_SIZE:-10}
+      MYSQL_MAX_OVERFLOW: ${MYSQL_MAX_OVERFLOW:-20}
+      MYSQL_POOL_TIMEOUT: ${MYSQL_POOL_TIMEOUT:-10}
+      MYSQL_IO_TIMEOUT: ${MYSQL_IO_TIMEOUT:-30}
+      # ---- 缓存：走 compose 内的 Redis ----
+      REDIS_URL: redis://redis:6379/0
+      REDIS_MAX_CONNECTIONS: ${REDIS_MAX_CONNECTIONS:-32}
+      # ---- 大模型：不填则规则兜底；也可在 .env 中提供后取消注释 ----
+      DIFY_BASE_URL: ${DIFY_BASE_URL:-}
+      DIFY_API_KEY: ${DIFY_API_KEY:-}
+      DIFY_APP_TYPE: ${DIFY_APP_TYPE:-auto}
+      DASHSCOPE_API_KEY: ${DASHSCOPE_API_KEY:-}
+      QWEN_MODEL: ${QWEN_MODEL:-qwen-plus}
+      # ---- 企业微信：不填为模拟推送并留痕 ----
+      WECOM_WEBHOOK_URL: ${WECOM_WEBHOOK_URL:-}
+      # ---- 演示数据 ----
+      AUTO_SEED: "true"
+      SEED_STORES: "240"
+      SEED_DAYS: "84"
+      SEED_RANDOM_SEED: "42"
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  mysql:
+    image: mysql:8.4
+    container_name: store-ops-mysql
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: root_pwd_change_me
+      MYSQL_DATABASE: store_ops_demo
+      MYSQL_USER: storeops
+      MYSQL_PASSWORD: storeops_pwd
+      TZ: Asia/Shanghai
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_0900_ai_ci
+      - --default-time-zone=+08:00
+    ports:
+      - "127.0.0.1:3306:3306"
+    volumes:
+      - mysql_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -ustoreops -pstoreops_pwd --silent"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 20s
+
+  redis:
+    image: redis:7-alpine
+    container_name: store-ops-redis
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "127.0.0.1:6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  mysql_data:
+  redis_data:

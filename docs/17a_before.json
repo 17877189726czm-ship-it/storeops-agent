@@ -1,0 +1,92 @@
+{
+  "store_daily": {
+    "sql": 10,
+    "digest": "9f40ee21a232b65331ea1f19fbe12ba7cb9dbfcb9463800501329248c14b3be5",
+    "stores": 1,
+    "1": {
+      "n": 24,
+      "median_ms": 5.92,
+      "p95_ms": 6.78
+    },
+    "4": {
+      "n": 24,
+      "median_ms": 34.05,
+      "p95_ms": 39.06
+    }
+  },
+  "store_weekly": {
+    "sql": 8,
+    "digest": "59a3fe2e682692ea0ba3d6544e4923db7036950190736279285c57783f508178",
+    "stores": 1,
+    "1": {
+      "n": 24,
+      "median_ms": 2.38,
+      "p95_ms": 2.93
+    },
+    "4": {
+      "n": 24,
+      "median_ms": 12.74,
+      "p95_ms": 13.88
+    }
+  },
+  "region_daily": {
+    "sql": 10,
+    "digest": "9ec70f151a1bbf2da3bc9fbebf5281db3810caa04b1a4eca03bec1ab55e14708",
+    "stores": 40,
+    "1": {
+      "n": 24,
+      "median_ms": 9.94,
+      "p95_ms": 14.23
+    },
+    "4": {
+      "n": 24,
+      "median_ms": 50.58,
+      "p95_ms": 56.51
+    }
+  },
+  "region_weekly": {
+    "sql": 8,
+    "digest": "171e45c43d5a6dd8f5dd831f212f98344eb331906c72a83a08c84f720ff8e9dc",
+    "stores": 40,
+    "1": {
+      "n": 24,
+      "median_ms": 8.08,
+      "p95_ms": 8.67
+    },
+    "4": {
+      "n": 24,
+      "median_ms": 43.28,
+      "p95_ms": 47.93
+    }
+  },
+  "group_daily": {
+    "sql": 10,
+    "digest": "7b0368da3e2d8b609236565c5799da02b5b48bf8ae980133003a8951b00211fc",
+    "stores": 240,
+    "1": {
+      "n": 24,
+      "median_ms": 28.77,
+      "p95_ms": 30.74
+    },
+    "4": {
+      "n": 24,
+      "median_ms": 134.96,
+      "p95_ms": 170.43
+    }
+  },
+  "group_weekly": {
+    "sql": 8,
+    "digest": "f79a2b7b90953866c8c5955f73151f99e9ddba8e852542167d053f031efbf68d",
+    "stores": 240,
+    "1": {
+      "n": 24,
+      "median_ms": 33.51,
+      "p95_ms": 44.9
+    },
+    "4": {
+      "n": 24,
+      "median_ms": 193.05,
+      "p95_ms": 210.89
+    }
+  }
+}
