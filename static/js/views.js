@@ -405,8 +405,16 @@ Views.qa = {
       if (r.workflow_id) {
         const names = {plan:"规划", summary:"总结", forecast:"客流预测", rank:"排名", query:"概况", compare:"周期对比", trend:"趋势", inventory:"库存", diagnosis:"诊断", schedule:"排班备货", review:"复盘", knowledge:"知识问答", retrieval:"检索"};
         const states = {success:"完成", empty:"无结果", blocked:"中止", failed:"失败"};
-        h += `<details class="msg-footnotes"><summary>执行记录 · ${r.steps.length} 步</summary>${r.steps.map(s =>
-          `<div>${escapeHtml(names[s.step] || s.step)} · ${escapeHtml(states[s.status] || s.status)} · ${escapeHtml(s.provider)} · ${s.ms} ms ${Number.isInteger(s.tokens) ? s.tokens + " tokens" : ""} ${escapeHtml(s.store_id || "")} ${escapeHtml(s.target_date || "")}</div>`).join("")}
+        const phases = [["context","日期与会话"],["rules","意图与规则"],["execution","执行与汇总"]];
+        const metrics = r.timings ? phases.map(([key,label]) => {
+          const ms = Number(r.timings[key]) || 0;
+          return `<div style="display:grid;grid-template-columns:6em 1fr 6em;gap:8px;align-items:center">
+            ${label}<progress style="width:100%;accent-color:#087f75" max="${Math.max(1,Number(r.latency_ms),ms)}" value="${ms}"></progress>
+            <span style="text-align:right">${ms.toFixed(2)} ms</span></div>`;
+        }).join("") : "";
+        h += `<details class="msg-footnotes"><summary>执行记录 · ${r.steps.length} 步</summary>
+          ${metrics}<div style="margin:8px 0">工具明细 · 已包含在阶段耗时内</div>${r.steps.map(s =>
+          `<div>${escapeHtml(names[s.step] || s.step)} · ${escapeHtml(states[s.status] || s.status)} · ${escapeHtml(s.provider)} · ${s.ms} ms ${Number.isInteger(s.tokens) ? s.tokens + " tokens" : ""} ${escapeHtml([s.tool,s.store_id,s.date,s.target_date].filter(Boolean).join(" · "))}</div>`).join("")}
           <div>记录编号 ${escapeHtml(r.workflow_id)}</div></details>`;
       }
       h += `<div class="msg-text">${renderMarkdown(r.answer_md)}</div>`;

@@ -14,7 +14,8 @@ jobs:
         with:
           python-version: '3.13'
           cache: pip
-      - run: python -m pip install -r requirements.txt
+      - run: python -m pip install -r requirements.lock
+      - run: python scripts/check_distribution.py
       - run: python -m pytest
       - name: Frontend syntax and interaction tests
         shell: pwsh
@@ -28,9 +29,22 @@ jobs:
           node --test @tests
       - name: Offline business quality checks
         run: python scripts/eval_phase18.py
+  compose:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run isolated MySQL and Redis demo
+        run: |
+          docker compose --env-file .env.example config --quiet
+          docker compose --env-file .env.example up -d --build
+          curl --fail --retry 30 --retry-delay 3 --retry-all-errors http://127.0.0.1:8000/api/meta -o /dev/null
+          curl --fail -H 'Content-Type: application/json' -d '{"query":"昨天营业额是多少"}' 'http://127.0.0.1:8000/api/workflows/run?local_only=true' | python -c "import json,sys; assert json.load(sys.stdin)['status']=='success'"
+      - if: always()
+        run: docker compose --env-file .env.example down
   release:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && github.event.repository.private
-    needs: pytest
+    needs: [pytest, compose]
     runs-on: windows-latest
     timeout-minutes: 15
     permissions:
@@ -45,7 +59,7 @@ jobs:
         with:
           python-version: '3.13'
           cache: pip
-      - run: python -m pip install -r requirements.txt
+      - run: python -m pip install -r requirements.lock
       - name: Verify extracted source package
         run: python scripts/package_release.py
       - name: Verify draft assets and publish

@@ -107,6 +107,7 @@ def run(db,payload,*,local_only=True, standard=False):
         history = {}
     if history.get("scope")!=scope or history.get("role")!=payload.role:
         history = {}
+    context_done = time.perf_counter()
     pending = history.get("pending")
     choice = dialogue.choice(q, pending)
     next_pending = None
@@ -227,6 +228,7 @@ def run(db,payload,*,local_only=True, standard=False):
         parsed["date_range"] = dict(start=str(day), end=str(day), label=str(day))
     shops = scoped(db,scope,parsed)
     target = shops[0].id if len(shops)==1 else ""
+    rules_done = time.perf_counter()
     plan = expected
     ranked_ids = previous_top if follow and not explicit["filters"] else []
     if "rank" in expected.tasks and len(expected.tasks)>1 and explicit["limit"] and parsed["limit"]>1:
@@ -336,7 +338,13 @@ def run(db,payload,*,local_only=True, standard=False):
         trace.append(dict(step="plan", provider="rule", status="blocked", ms=0))
     if not local_only and evidence and status=="success" and narrative=="rule":
         trace.append(dict(step="summary",provider="rule",status="success",ms=0))
-    elapsed=round((time.perf_counter()-begin)*1000)
+    finished = time.perf_counter()
+    elapsed=round((finished-begin)*1000)
+    timings = {
+        "context": round(1000*(context_done-begin), 2),
+        "rules": round(1000*(rules_done-context_done), 2),
+        "execution": round(1000*(finished-rules_done), 2),
+    }
     options = {"low": ("最低", "降幅最大"), "week": ("确认", "取消")}
     suggestions = [dict(type="ask", label=item, query=item) for item in options.get(next_pending, ())]
     if schedule_date:
@@ -363,6 +371,6 @@ def run(db,payload,*,local_only=True, standard=False):
     elif pending:
         cache.delete(session_key)
     cache.invalidate_prefix("overview:")
-    return dict(workflow_id=uid,log_id=log.id,session_id=sid,intent="workflow",mode=mode,narrative_mode=narrative,
+    return dict(workflow_id=uid,timings=timings,log_id=log.id,session_id=sid,intent="workflow",mode=mode,narrative_mode=narrative,
                 status=status,hit=log.hit,parsed=parsed,answer_md=answer,chart=chart,table=table,steps=trace,
                 citations=refs,suggestions=suggestions,scope_note="",footnotes=qa._footnotes(latest),latency_ms=elapsed)

@@ -93,7 +93,16 @@ def build_index(corpus):
             dense /= np.maximum(np.linalg.norm(dense, axis=1, keepdims=True), 1e-9)
         except np.linalg.LinAlgError:
             projection = dense = None
-    return items, counts, vocab, idf, norms, projection, dense, headlines
+    # 在小语料索引内预计算词项贡献，限制缓存占用。大语料仍按查询计算。
+    weights = None
+    if n * len(vocab) <= 250_000:
+        weights = np.zeros((len(vocab), n))
+        for i, row in enumerate(counts):
+            for token, freq in row.items():
+                j = vocab[token]
+                weights[j, i] = idf[j] * freq * 2.5 / (freq + norms[i])
+        weights.flags.writeable = False
+    return items, counts, vocab, idf, norms, projection, dense, headlines, weights
 
 
 def search_docs(db: Session, query: str, doc_type: str | None = None, top_k: int = 3) -> list[dict]:
@@ -108,7 +117,7 @@ def search_docs(db: Session, query: str, doc_type: str | None = None, top_k: int
     idx = build_index(tuple((d.id, d.title, d.tags, d.content) for d in docs.values()))
     if not idx:
         return []
-    items, counts, vocab, idf, norms, projection, dense, headlines = idx
+    items, counts, vocab, idf, norms, projection, dense, headlines, weights = idx
     expanded = expand(query)
     terms = set(tokenize(expanded)) & vocab.keys()
     if not terms:
@@ -117,8 +126,11 @@ def search_docs(db: Session, query: str, doc_type: str | None = None, top_k: int
     vector = np.zeros(len(vocab))
     for t in sorted(terms):
         j = vocab[t]
-        tf = np.array([row[t] for row in counts])
-        bm += idf[j] * tf * 2.5 / (tf + norms)
+        if weights is None:
+            tf = np.array([row[t] for row in counts])
+            bm += idf[j] * tf * 2.5 / (tf + norms)
+        else:
+            bm += weights[j]
         vector[j] = idf[j]
     cosine = np.zeros(len(items))
     if projection is not None:

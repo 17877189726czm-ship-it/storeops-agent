@@ -320,7 +320,7 @@ def main():
     except LaunchError as exc:
         print(exc)
     except Exception as exc:
-        print("操作未完成", type(exc).__name__, "请检查 PHASE20B.md 及启动窗口。")
+        print("操作未完成", type(exc).__name__, "请检查 docs/development/PHASE20B.md 及启动窗口。")
     return 1
 
 

@@ -5,15 +5,15 @@
 
 ## 第六阶段 · 经营问数与多轮对话
 
-沿用第五阶段启动器，进入[本地问数](http://127.0.0.1:8015/?mode=local#qa)，按[第六阶段演示与验收](../PHASE6.md)验证歧义澄清、区域排名追问和跨日期排班。
+沿用第五阶段启动器，进入[本地问数](http://127.0.0.1:8015/?mode=local#qa)，按[第六阶段演示与验收](development/PHASE6.md)验证歧义澄清、区域排名追问和跨日期排班。
 
 ## 第五阶段 · 账号权限与多门店并发
 
-运行 `python scripts/start_phase5.py`，用终端生成的账号密码打开[本机登录页](http://127.0.0.1:8015/?mode=local#overview)。独立演示启用认证，主服务默认沿用旧配置。账号管理、权限边界和并发结果见[第五阶段验收](../PHASE5.md)。
+运行 `python scripts/start_phase5.py`，用终端生成的账号密码打开[本机登录页](http://127.0.0.1:8015/?mode=local#overview)。独立演示启用认证，主服务默认沿用旧配置。账号管理、权限边界和并发结果见[第五阶段验收](development/PHASE5.md)。
 
 ## 第四阶段 · 智能体与离线评测
 
-运行 `python scripts/start_local_workflow.py --today` 并打开 [本地工作流](http://127.0.0.1:8012/?mode=local#qa)。带此参数时按启动当天日期使用独立演示库，同日重启继续使用同一个库。原有数据库不变。新增依赖 NumPy，完整说明见 [第四阶段验收](../PHASE4.md)。
+运行 `python scripts/start_local_workflow.py --today` 并打开 [本地工作流](http://127.0.0.1:8012/?mode=local#qa)。带此参数时按启动当天日期使用独立演示库，同日重启继续使用同一个库。原有数据库不变。新增依赖 NumPy，完整说明见 [第四阶段验收](development/PHASE4.md)。
 
 ## 第三阶段 · 本地工作流
 
