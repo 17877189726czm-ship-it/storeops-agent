@@ -1,4 +1,5 @@
 """出站 Dify 调用。模型只选择工具与证据编号，不能指定 URL、门店权限或改写数值。"""
+from .. import monitoring
 import json
 import time
 from typing import Literal
@@ -46,11 +47,12 @@ def cloud(key, task, system, user, event, chat=False, stage=False):
     elif stage:
         body["inputs"] = {"context":user}
     url = settings.dify_base_url.rstrip("/").removesuffix("/v1")
-    r = httpx.post(f"{url}/v1/{endpoint}", headers={"Authorization":"Bearer "+key},
+    r = httpx.post(f"{url}/v1/{endpoint}", headers={**monitoring.headers(), "Authorization":"Bearer "+key},
                    json=body, timeout=min(settings.workflow_timeout, settings.dify_timeout),trust_env=settings.llm_trust_env)
     r.raise_for_status()
     obj = r.json()
     data = obj if chat else obj["data"]
+    monitoring.usage((obj.get("metadata") or {}).get("usage") if chat else data)
     event["run_id"] = obj.get("workflow_run_id") or data.get("id") or obj.get("message_id")
     event["tokens"] = data.get("total_tokens") or (obj.get("metadata") or {}).get("usage",{}).get("total_tokens")
     if chat:
@@ -84,7 +86,8 @@ def choose(task, payload, schema, trace, validate, *, stage=""):
                     request["correction"] = "上次结果未通过校验。请按 JSON Schema 重新生成，不得添加未请求的任务或虚构证据编号。"
                 user = json.dumps(request, ensure_ascii=False, default=str)
                 if provider == "dify":
-                    txt = cloud(key, task, system, user, event, chat, stage in settings.workflow_stage_keys)
+                    with monitoring.model_call("dify", task):
+                        txt = cloud(key, task, system, user, event, chat, stage in settings.workflow_stage_keys)
                 else:
                     txt = llm_gateway._call_qwen(system, user, json_mode=True, event=event,
                                                  timeout=min(settings.workflow_timeout, settings.llm_timeout))

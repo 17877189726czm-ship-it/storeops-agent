@@ -1,4 +1,5 @@
 """登录后的 Chatflow 专用通道。云端会话标识不交给浏览器。"""
+from .. import monitoring
 import hashlib
 import json
 import re
@@ -66,7 +67,7 @@ def invoke(body):
     try:
         response = httpx.post(
             "https://api.dify.ai/v1/chat-messages",
-            headers={"Authorization": "Bearer " + settings.dify_chatflow_key.strip()},
+            headers={**monitoring.headers(), "Authorization": "Bearer " + settings.dify_chatflow_key.strip()},
             json=body, timeout=cloud_timeout(), trust_env=False, follow_redirects=False)
         if response.status_code == 429:
             delay = response.headers.get("Retry-After", "").strip()
@@ -141,7 +142,10 @@ def send(db, payload, sid):
         resolved_day = history or inputs["data_end"]
         body["query"] = f"查询{store}在{resolved_day}的{metric}"
     start = time.perf_counter()
-    answer, cid, *usage = invoke(body)
+    with monitoring.model_call("dify", "chatflow"):
+        answer, cid, *usage = invoke(body)
+        if usage:
+            monitoring.usage(usage[0])
     ms = round(1000 * (time.perf_counter() - start))
     parsed = dict(inputs, continued="conversation_id" in body, expanded=body["query"] != query)
     if metric:
@@ -163,6 +167,8 @@ def send(db, payload, sid):
     db.flush()
     log_id = log.id
     db.commit()
+    cache.invalidate_prefix("qa-stats:")
+    monitoring.finish_qa(log_id, "chatflow_fallback" if snapshot["fallback"] else None)
     visual = extra.get("visual")
     single_day = visual["period"] if visual and re.fullmatch(r"\d{4}-\d{2}-\d{2}", visual["period"]) else None
     cache.set_json(key, {"binding": binding, "id": cid, "revenue_day": revenue_date,

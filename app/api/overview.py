@@ -11,6 +11,14 @@ from ..services import overview as overview_service
 router = APIRouter(prefix="/api", tags=["overview"])
 
 
+@router.get("/live")
+def live(region: str | None = None, store_id: str | None = None,
+         detail: bool = False, db: Session = Depends(get_db)) -> dict:
+    from ..services.live import snapshot
+    region, store_id = auth.restrict(db, region, store_id)
+    return snapshot(db, region, store_id, detail)
+
+
 @router.get("/overview")
 def overview(
     region: str | None = Query(default=None),

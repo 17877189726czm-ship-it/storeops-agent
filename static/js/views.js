@@ -65,11 +65,13 @@ function fmtAdviceMoney(v) { return v === null || v === undefined ? "—" : "¥"
  * 1. 经营总览
  * ===================================================================== */
 Views.overview = {
-  async mount(root) {
+  async mount(root, task) {
+    const requestScope = scopeQuery();
     const [ov, schedInit] = await Promise.all([
       api.get("/api/overview" + scopeQuery()),
       limitedAccount ? null : api.get("/api/scheduler/status").catch(() => null),
     ]);
+    if (State.view !== "overview" || requestScope !== scopeQuery()) return;
     let sched = schedInit;
     const kpiIcon = {
       revenue: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 19V5M4 19h16"/><path d="M8 15l4-4 3 2 5-6"/></svg>`,
@@ -106,6 +108,7 @@ Views.overview = {
     const ops = ov.ops || {};
     const hy = ov.anomalies ? ov.anomalies.by_severity || {} : {};
     root.innerHTML = `<div class="view">
+      <section id="live-board"></section>
       <div class="kpi-grid">${kpiHtml}</div>
       <div class="grid g-2-1 mt16">
         <div class="panel">
@@ -142,6 +145,8 @@ Views.overview = {
       </div>
     </div>`;
 
+    mountMonitoring(root);
+    LiveBoard.start(task?.restore);
     // 近 30 天趋势图
     const trend = ov.trend || [];
     if (trend.length) {
@@ -230,53 +235,58 @@ Views.overview = {
  * 2. 经营问数
  * ===================================================================== */
 Views.qa = {
-  async mount(root) {
+  async mount(root, task) {
     const INTENT_LABEL = { inventory: "库存查询", metric_rank: "门店排行", metric_compare: "分组对比", metric_trend: "趋势分析", metric_query: "经营概况", diagnose: "异常归因", knowledge: "知识检索", schedule: "排班备货" };
-    const OPS_EXAMPLES = [
-      { q: "昨天营业额下降超过20%的门店有哪些", hint: "阈值筛选 + 门店排行" },
-      { q: "各区域客单价对比", hint: "分组对比" },
-      { q: "近7天营业额和客流趋势", hint: "趋势 + 多指标" },
-      { q: "昨天异常门店的诊断原因是什么", hint: "自动诊断汇总" },
+    const cards = () => {
+      if (engine.value === "chatflow") return [
+        ["经营问数", "查询" + State.scope.value + "在" + State.meta.data_end + "的营业额"],
+        ["制度查询", "按营销规范，门店打8.2折需要谁审批？"],
+        ["排班备货", "帮" + State.scope.value + "生成明天的排班和备货建议"]
+      ];
+      return State.role === "manager" ? [
+        ["经营概况", "本店昨天经营怎么样"], ["趋势分析", "本店近7天客流趋势"],
+        ["智能排班","明天本店排班怎么安排"], ["库存查询","查询本店当前库存"]
+      ] : [
+        ["业绩排行", "昨天哪家店营业额最高？"], ["趋势分析","近7天营业额和客流趋势"],
+        ["异常诊断","昨天哪些门店营业额下降超过20%？"], ["制度查询","门店折扣审批有什么规定？"]
+      ];
+    };
+    const glyphs = [
+      "M4 19v-6h4v6zm6 0V5h4v14zm6 0V9h4v10z",
+      "M3 17l6-7 4 4 8-9m-6 0h6v6",
+      "M12 4 2 20h20L12 4zm0 6v4m0 3v.2",
+      "M12 6Q7 3 2 5v14q5-2 10 1 5-3 10-1V5q-5-2-10 1v14"
     ];
-    const MANAGER_EXAMPLES = [
-      { q: "本店昨天经营怎么样", hint: "单店经营概况" },
-      { q: "为什么本店昨天营业额下降", hint: "异常归因与证据" },
-      { q: "明天本店排班怎么安排", hint: "排班 + 备货建议" },
-      { q: "损耗率怎么算", hint: "指标口径检索" },
-    ];
-    const SIDE_EXAMPLES = [
-      "哪家店昨天营业额低",
-      "各区域客单价对比",
-      "昨天营业额下降超过20%的门店有哪些",
-      "明天上海人民广场店排班怎么安排",
-      "门店折扣审批有什么规定",
-      "损耗率怎么算",
-    ];
-
+    const icon = path => `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${path}"/></svg>`;
     root.innerHTML = `<div class="view"><div class="qa-layout">
       <div class="panel chat-panel">
-        <div class="workflow-bar">
-          <label for="qa-engine">问数模式</label>
+        <div class="workflow-bar"><h2 id="task-title"></h2>
+          <button id="toggle-board" class="chip" aria-controls="live-board" aria-expanded="false">看销售与库存</button>
+          <button id="show-context" class="chip" aria-haspopup="dialog">${ICON.search} 更多选项</button>
+          <div id="qa-tools" hidden><button class="chip" data-insights>使用效果</button><button class="chip" data-history>建议记录</button>
+            <button class="chip" data-notices>企微通知</button>
+            <button class="chip" data-report>导出会话报告</button></div>
+        </div>
+        <section id="live-board"></section>
+        <div class="chat-messages" id="qa-messages" role="log" aria-label="经营问数"></div>
+        <div class="chat-input-wrap">
+          <div class="chat-input-row">
+            <textarea id="qa-input" class="chat-input" rows="1" maxlength="300" aria-label="输入经营问题" placeholder="问问营业额、客流或排班…"></textarea>
+            <button class="btn btn-primary send-btn" id="qa-send" aria-label="发送问题" title="发送问题">${icon("M12 20V4m-7 7 7-7 7 7")}</button>
+          </div>
+          <div class="chat-hint"><span>Enter 发送 · Shift + Enter 换行</span><span id="qa-scope-hint"></span></div>
+        </div>
+      </div>
+      <dialog class="qa-side" aria-label="对话详情">
+        <div class="detail-heading">对话与设置<button id="close-context" aria-label="关闭详情">×</button></div>
+        <div class="side-card"><div class="body engine-options"><label for="qa-engine">问数模式</label>
           <select id="qa-engine">
             <option value="standard">常规问数</option>
             <option value="local">本地工作流</option>
             ${State.chatflow ? '<option value="chatflow">Dify 云端工作流</option>' : ''}
           </select>
           <span id="workflow-hint" class="small muted"></span>
-          <div id="qa-tools" hidden><button class="chip" data-insights>使用效果</button><button class="chip" data-history>建议记录</button>
-            <button class="chip" data-notices>企微通知</button>
-            <button class="chip" data-report>导出会话报告</button></div>
-        </div>
-        <div class="chat-messages" id="qa-messages"></div>
-        <div class="chat-input-wrap">
-          <div class="chat-input-row">
-            <textarea id="qa-input" class="chat-input" rows="1" placeholder="输入问题，例如：昨天营业额下降超过20%的门店有哪些"></textarea>
-            <button class="btn btn-primary send-btn" id="qa-send">${ICON.send}<span>发送</span></button>
-          </div>
-          <div class="chat-hint"><span>Enter 发送 · Shift + Enter 换行 · 支持多轮追问（如“那华东区呢”“只看商场店”）</span><span id="qa-scope-hint"></span></div>
-        </div>
-      </div>
-      <div class="qa-side">
+</div></div>
         <div class="side-card" id="workflow-stats" hidden>
           <div class="head">工作流累计统计</div>
           <div class="body small muted" aria-live="polite"></div>
@@ -290,15 +300,29 @@ Views.qa = {
         </div>
         <div class="side-card">
           <div class="head">${ICON.book} 示例问题</div>
-          <div class="body"><div class="side-examples">${SIDE_EXAMPLES.map((q) => `<button class="side-example" data-ask="${escapeHtml(q)}">${escapeHtml(q)}</button>`).join("")}</div></div>
+          <div class="body"><div class="side-examples"></div></div>
         </div>
-      </div>
+      </dialog>
     </div></div>`;
 
     const messagesEl = $("#qa-messages");
     const inputEl = $("#qa-input");
     const sendBtn = $("#qa-send");
     const engine = $("#qa-engine");
+    const boardButton = $("#toggle-board");
+    function showBoard(open) {
+      $(".chat-panel",root).classList.toggle("show-board", open);
+      boardButton.setAttribute("aria-expanded",String(open));
+      boardButton.textContent = open ? "收起销售与库存" : "看销售与库存";
+    }
+    boardButton.onclick = () => showBoard(boardButton.getAttribute("aria-expanded") !== "true");
+    const drawer = $(".qa-side", root);
+    sendBtn.disabled = engine.disabled = $("#qa-reset").disabled = State.qaBusy;
+    $("#show-context").onclick = () => drawer.showModal();
+    $("#close-context").onclick = () => drawer.close();
+    drawer.onclick = e => {
+      if (e.target === drawer && e.clientX < drawer.getBoundingClientRect().left) drawer.close();
+    };
     const tools = bindChatflowTools(root);
     tools.querySelector("[data-insights]").onclick = ()=>showInsights(inputEl);
     tools.querySelector("[data-notices]").onclick = ()=>showNotices();
@@ -331,55 +355,58 @@ Views.qa = {
       updateStats();
       const cloud = engine.value === "chatflow";
       tools.hidden = !cloud;
-      $("#workflow-hint").textContent = cloud ? "发送至 Dify Cloud · 仅本店 · 19B" :
-        local ? "本地规则与知识库 · 不调用云端模型" : "";
+      $("#workflow-hint").textContent = cloud ? "Dify Cloud · 仅本店" :
+        local ? "本地规则与知识库" : "跨周对比和复盘请选本地工作流";
       const cloudExamples = [`查询${State.scope.value}在${State.meta.data_end}的营业额`,
         "为什么下降？", "按营销规范，门店打8.2折需要谁审批？"];
-      $(".qa-side .side-examples").innerHTML = (cloud ? cloudExamples : local ? localExamples : SIDE_EXAMPLES)
+      $(".qa-side .side-examples").innerHTML = (cloud ? cloudExamples : State.role === "manager"
+        ? [...cards().map(c=>c[1]),"诊断本店昨天营业额下降原因","损耗率怎么算",local ? "本店上周经营复盘" : "本店近7天营业额趋势"]
+        : [...cards().map(c=>c[1]), ...(local ? localExamples : ["近7天营业额趋势","巡店标准是什么","损耗率怎么算"])])
         .map(q => `<button class="side-example" data-ask="${escapeHtml(q)}">${escapeHtml(q)}</button>`).join("");
     };
     const mode = new URLSearchParams(location.search).get("mode");
     engine.value = State.qaEngine || (mode === "chatflow" && State.chatflow ? "chatflow" : mode === "local" ? "local" : "standard");
     refreshEngine();
     engine.addEventListener("change", () => {
+      const draft = inputEl.value;
       State.qaEngine = engine.value;
+      updateScopeHint();
       refreshEngine();
       $("#qa-reset").click();
+      inputEl.value = draft;
+      inputEl.dispatchEvent(new Event("input"));
     });
 
     const updateScopeHint = () => {
-      $("#qa-scope-hint").textContent = scopeHintText();
+      $("#task-title").textContent = State.role === "manager" ? "本店销售与库存" : "区域销售与库存";
+      inputEl.placeholder = State.role === "manager" ? "例如，明天本店要备多少货？" : "例如，昨天哪家店营业额最低？";
+      $("#qa-scope-hint").textContent = roleLabel() + " · " + scopeLabel() + (engine.value === "chatflow" ? " · 云端，仅限本店" : "");
       $("#qa-side-scope").textContent = `数据权限：${roleLabel()}仅可访问「${scopeLabel()}」范围；服务端对所有查询强制执行该范围过滤。`;
     };
 
-    const welcomeHtml = () => engine.value === "chatflow" ? `
-      <div class="welcome"><h3>${escapeHtml(State.scope.value)} · Dify 云端工作流</h3>
-      <p>本店数据截至 ${escapeHtml(State.meta.data_end)}。可以连续追问，切换模式将开始新对话。</p>
-      <div class="example-grid">${[`查询${State.scope.value}在${State.meta.data_end}的营业额`,
-        "按营销规范，门店打8.2折需要谁审批？", `帮${State.scope.value}生成明天的排班和备货建议`]
-        .map(q => `<button class="example-card" data-ask="${escapeHtml(q)}">${escapeHtml(q)}</button>`).join("")}
-      </div></div>` : `
-      <div class="welcome">
-        <div class="welcome-head">
-          <div class="assistant-avatar">智</div>
-          <div>
-            <h3>你好，我是门店经营智能体</h3>
-            <p>我可以基于门店 POS 与库存数据回答经营问题：查数排名、趋势对比、异常归因、排班备货建议，也能检索指标口径与运营规范。<br>当前数据截至 <b>${State.meta.data_end}</b>，当前视角：<b>${roleLabel()} · ${escapeHtml(scopeLabel())}</b>。</p>
-          </div>
-        </div>
-        <div class="example-title">区域运营常用</div>
-        <div class="example-grid">${OPS_EXAMPLES.map((e) => `<button class="example-card" data-ask="${escapeHtml(e.q)}"><span class="q">${escapeHtml(e.q)}</span><span class="hint">${escapeHtml(e.hint)}</span></button>`).join("")}</div>
-        <div class="example-title">店长常用 <span class="faint" style="font-weight:400">（切换到“店长”角色后“本店”指所辖门店）</span></div>
-        <div class="example-grid">${MANAGER_EXAMPLES.map((e) => `<button class="example-card" data-ask="${escapeHtml(e.q)}"><span class="q">${escapeHtml(e.q)}</span><span class="hint">${escapeHtml(e.hint)}</span></button>`).join("")}</div>
-        <div class="example-title">更多想问的</div>
-        <div class="example-grid">
-          <button class="example-card" data-ask="上海各门店昨天营业额排名"><span class="q">上海各门店昨天营业额排名</span><span class="hint">城市 + 门店排名</span></button>
-          <button class="example-card" data-ask="昨天损耗率超过8%的门店有哪些"><span class="q">昨天损耗率超过8%的门店有哪些</span><span class="hint">损耗异常排查</span></button>
-          <button class="example-card" data-ask="近7天各区域营业额和客单价对比"><span class="q">近7天各区域营业额和客单价对比</span><span class="hint">多指标区域对比</span></button>
-          <button class="example-card" data-ask="巡店标准是什么"><span class="q">巡店标准是什么</span><span class="hint">知识库检索</span></button>
+    const welcomeHtml = () => `
+      <div class="starters">
+        <div class="starter-title"><strong>常用问题</strong>点一下就能查</div>
+        <div class="prompt-grid">${cards().map(([title,q],i) => `
+          <button class="prompt-card example-card" data-ask="${escapeHtml(q)}">
+            <strong>${icon(title==="智能排班" ? "M3 6h18v15H3zM3 11h18M8 3v5m8-5v5" : title==="库存查询" ? "M3 7l9-4 9 4-9 5zM3 7v10l9 5 9-5V7M12 12v10" : glyphs[i])}${title}</strong>
+            <span>${escapeHtml(q)}</span>
+          </button>`).join("")}
         </div>
       </div>`;
-
+    const turns = $("#turns");
+    turns.onclick = e => {
+      const button = e.target.closest("[data-turn]");
+      if (!button) return;
+      setMenu(false);
+      messagesEl.children[Number(button.dataset.turn)]?.scrollIntoView({block:"start"});
+    };
+    function showTurns() {
+      const questions = State.qaThread.map((msg,i)=> msg.role==="user" ?
+        `<button data-turn="${i}" title="${escapeHtml(msg.text)}">${escapeHtml(msg.text)}</button>` : "").filter(Boolean);
+      turns.innerHTML = questions.reverse().join("");
+      $("#recent").hidden = !questions.length;
+    }
     const metaBadges = (r) => {
       if (r.mode === "chatflow") return `<span class="tag tag-purple">Dify 云端工作流</span>
         <span class="tag tag-gray">${r.parsed.continued ? "连续追问" : "新对话"}</span>
@@ -401,15 +428,23 @@ Views.qa = {
     const assistantHtml = (msg, idx) => {
       const r = msg.res;
       let h = `<div class="msg msg-assistant"><div class="assistant-avatar">智</div><div class="msg-body"><div class="msg-card">`;
-      h += `<div class="msg-meta">${metaBadges(r)}</div>`;
+      h += `<details class="answer-info"><summary>${escapeHtml(scopeLabel())} · 查看回答详情</summary><div class="msg-meta">${metaBadges(r)}</div>`;
       if (r.workflow_id) {
         const names = {plan:"规划", summary:"总结", forecast:"客流预测", rank:"排名", query:"概况", compare:"周期对比", trend:"趋势", inventory:"库存", diagnosis:"诊断", schedule:"排班备货", review:"复盘", knowledge:"知识问答", retrieval:"检索"};
         const states = {success:"完成", empty:"无结果", blocked:"中止", failed:"失败"};
-        h += `<details class="msg-footnotes"><summary>执行记录 · ${r.steps.length} 步</summary>${r.steps.map(s =>
-          `<div>${escapeHtml(names[s.step] || s.step)} · ${escapeHtml(states[s.status] || s.status)} · ${escapeHtml(s.provider)} · ${s.ms} ms ${Number.isInteger(s.tokens) ? s.tokens + " tokens" : ""} ${escapeHtml(s.store_id || "")} ${escapeHtml(s.target_date || "")}</div>`).join("")}
+        const phases = [["context","日期与会话"],["rules","意图与规则"],["execution","执行与汇总"]];
+        const metrics = r.timings ? phases.map(([key,label]) => {
+          const ms = Number(r.timings[key]) || 0;
+          return `<div style="display:grid;grid-template-columns:6em 1fr 6em;gap:8px;align-items:center">
+            ${label}<progress style="width:100%;accent-color:#087f75" max="${Math.max(1,Number(r.latency_ms),ms)}" value="${ms}"></progress>
+            <span style="text-align:right">${ms.toFixed(2)} ms</span></div>`;
+        }).join("") : "";
+        h += `<details class="msg-footnotes"><summary>执行记录 · ${r.steps.length} 步</summary>
+          ${metrics}<div style="margin:8px 0">工具明细 · 已包含在阶段耗时内</div>${r.steps.map(s =>
+          `<div>${escapeHtml(names[s.step] || s.step)} · ${escapeHtml(states[s.status] || s.status)} · ${escapeHtml(s.provider)} · ${s.ms} ms ${Number.isInteger(s.tokens) ? s.tokens + " tokens" : ""} ${escapeHtml([s.tool,s.store_id,s.date,s.target_date].filter(Boolean).join(" · "))}</div>`).join("")}
           <div>记录编号 ${escapeHtml(r.workflow_id)}</div></details>`;
       }
-      h += `<div class="msg-text">${renderMarkdown(r.answer_md)}</div>`;
+      h += `</details><div class="msg-text">${renderMarkdown(r.answer_md)}</div>`;
       if (r.visual_notice) h += `<p class="small muted">${escapeHtml(r.visual_notice)}</p>`;
       if (r.visual) h += `<section class="qa-viz" id="qa-viz-${idx}" aria-label="经营数据图表"></section>`;
       else {
@@ -417,11 +452,18 @@ Views.qa = {
         if (r.table && r.table.rows && r.table.rows.length) h += `<div class="msg-table">${renderDataTable(r.table)}</div>`;
       }
       if (r.citations && r.citations.length) h += `<div class="citations">${r.citations.map((c) => `<div class="citation"><b>[${c.index}] 《${escapeHtml(c.title)}》</b> · ${escapeHtml(c.doc_type)} · ${escapeHtml(c.source)}${c.chunk_id ? " · 段落 " + escapeHtml(c.chunk_id) : ""}</div>`).join("")}</div>`;
+      if (msg.sourceNote) h += `<div class="live-note">${escapeHtml(msg.sourceNote)}</div>`;
       if (r.footnotes && r.footnotes.length) h += `<details class="msg-footnotes"><summary>口径与数据来源</summary>${r.footnotes.map((f) => `<div>· ${escapeHtml(f)}</div>`).join("")}</details>`;
       if (r.suggestions && r.suggestions.length) {
         h += `<div class="suggestion-chips">${r.suggestions.map((s) => s.type === "nav"
           ? `<button class="chip nav" data-nav="${escapeHtml(s.value)}">前往：${escapeHtml(s.label)}</button>`
           : `<button class="chip" data-ask="${escapeHtml(s.query)}">追问：${escapeHtml(s.label)}</button>`).join("")}</div>`;
+      }
+      if (!r.suggestions?.length && r.hit && !r.fallback) {
+        const next = {inventory:["schedule","查看备货建议"], metric_rank:["diagnosis","查看异常门店"],
+          metric_trend:["overview","查看销售与客流"], metric_query:["overview","查看经营明细"],
+          diagnose:["review","查看日报与周报"], schedule:["schedule","查看排班备货"]}[r.intent];
+        if (next) h += `<div class="suggestion-chips"><button class="chip nav" data-nav="${next[0]}">${next[1]} →</button></div>`;
       }
       h += decisionHtml(r,idx);
       h += assessmentHtml(r,idx);
@@ -439,6 +481,9 @@ Views.qa = {
     const scrollBottom = () => { messagesEl.scrollTop = messagesEl.scrollHeight; };
 
     const renderThread = (from = 0) => {
+      showBoard(false);
+      showTurns();
+      $(".chat-panel",root).classList.toggle("blank", !State.qaThread.length);
       // 追加问题或替换末尾的等待提示时，保留历史图表及其交互状态。
       if (!from) {
         disposeCharts();
@@ -479,6 +524,7 @@ Views.qa = {
       const q = (text || "").trim();
       if (!q || State.qaBusy) return;
       State.qaBusy = true;
+      $("#new-chat").disabled = true;
       State.qaThread.push({ role: "user", text: q });
       const pending = { role: "assistant", pending: true, query: q };
       State.qaThread.push(pending);
@@ -494,23 +540,53 @@ Views.qa = {
           session_id: State.qaSessionId,
           role: State.role === "manager" ? "manager" : "ops",
           scope: qaScopePayload(),
-        });
+        }, path === "/api/qa/ask" ? (preview, delta) => {
+          if (!root.contains(inputEl) || !State.qaThread.includes(pending)) return;
+          const card = messagesEl.lastElementChild?.querySelector(".msg-card");
+          if (!card) return;
+          if (delta !== undefined) {
+            const hint = card.querySelector(".qa-stream-text");
+            if (hint) {
+              if (!hint.dataset.started) {
+                hint.dataset.started = "1";
+                hint.className = "qa-stream-text";
+                hint.textContent = "";
+              }
+              hint.append(delta);
+            }
+            return;
+          }
+          const info = document.createElement("div");
+          info.style.whiteSpace = "pre-wrap";
+          info.textContent = preview.replace(/\*\*/g, "").split("\n>")[0].trim();
+          card.replaceChildren(info);
+          const hint = document.createElement("p");
+          hint.className = "small muted qa-stream-text";
+          hint.style.whiteSpace = "pre-wrap";
+          hint.textContent = "已查到经营数据，正在生成解读…";
+          card.append(hint);
+        } : undefined);
         Object.assign(pending, qaReplyState(res));
+        if (State.qaThread.includes(pending)) pending.sourceNote = LiveBoard.note();
         if (res.workflow_id) updateStats();
         if (root.contains(inputEl) && State.qaThread.includes(pending)) setParsed(res);
       } catch (err) {
         Object.assign(pending, qaFailureState(err, engine.value === "chatflow"));
       } finally {
         State.qaBusy = false;
+        $("#new-chat").disabled = false;
+        if (!root.contains(inputEl) && State.view === "qa") {
+          mountCurrentView();
+        }
         sendBtn.disabled = false;
         engine.disabled = false;
         if (!root.contains(inputEl)) return;
         if ($("#qa-reset")) $("#qa-reset").disabled = false;
         if (!State.qaThread.includes(pending)) return;
         renderThread(State.qaThread.indexOf(pending));
-        if (pending.res?.visual) messagesEl.lastElementChild.scrollIntoView({block:"start"});
+        if (messagesEl.lastElementChild.offsetHeight > messagesEl.clientHeight) messagesEl.lastElementChild.scrollIntoView({block:"start"});
         else scrollBottom();
-        inputEl.focus({preventScroll:true});
+        if (matchMedia("(pointer:fine)").matches) inputEl.focus({preventScroll:true});
       }
     };
 
@@ -518,7 +594,7 @@ Views.qa = {
       if (State.qaBusy) return toast("上一条问题正在处理中，已保留草稿","warn");
       const text = inputEl.value;
       if (!text.trim()) { toast("请输入问题", "warn"); return; }
-      inputEl.value = ""; inputEl.style.height = "auto";
+      State.qaDraft = ""; inputEl.value = ""; inputEl.style.height = "auto";
       ask(text);
     };
 
@@ -607,10 +683,15 @@ Views.qa = {
       if (e.key === "Enter" && !e.shiftKey && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); submit(); }
     });
     inputEl.addEventListener("input", () => {
+      State.qaDraft = inputEl.value;
       inputEl.style.height = "auto";
       inputEl.style.height = Math.min(inputEl.scrollHeight, 120) + "px";
     });
     $("#qa-reset").addEventListener("click", async () => {
+      if (State.qaBusy) return;
+      drawer.close();
+      inputEl.value = State.qaDraft = "";
+      inputEl.style.height = "auto";
       api.post(`/api/qa/sessions/${State.qaSessionId}/reset`).catch(() => {});
       State.qaSessionId = "web-" + Math.random().toString(36).slice(2, 10);
       State.qaThread = [];
@@ -620,17 +701,25 @@ Views.qa = {
     });
     $(".qa-side .side-examples", root).addEventListener("click", e => {
       const item = e.target.closest("[data-ask]");
-      if (item) ask(item.dataset.ask);
+      if (item) { drawer.close(); ask(item.dataset.ask); }
     });
 
+    inputEl.value = State.qaDraft || "";
+    inputEl.dispatchEvent(new Event("input"));
     renderThread();
     updateScopeHint();
+    LiveBoard.start(task?.restore);
+    const latestReply = State.qaThread.slice().reverse().find(m => m.res);
+    if (latestReply) { setParsed(latestReply.res); scrollBottom(); }
 
     return {
       refreshScopeHint() {
+        drawer.close();
+        inputEl.value = State.qaDraft = "";
+        inputEl.style.height = "auto";
+        refreshEngine();
         updateScopeHint();
-        State.qaThread = [];
-        State.qaSessionId = "web-" + Math.random().toString(36).slice(2, 10);
+        LiveBoard.start();
         $("#qa-parsed").textContent = "范围已切换，请重新提问。";
         renderThread();
       },
@@ -642,12 +731,20 @@ Views.qa = {
  * 3. 异常诊断
  * ===================================================================== */
 Views.diagnosis = {
-  async mount(root) {
+  async mount(root, task, active) {
+    const focus = task && State.meta.stores.find(store => store.id === task.storeId &&
+      (State.scope.type === "region" ? store.region === State.scope.value : store.id === State.scope.value));
+    if (task && !focus) throw new Error("当前范围找不到所选门店，请返回首页重新选择。");
+    let requestId = 0;
     const dataEnd = State.meta.data_end;
     const viewState = { date: dataEnd, severity: "", rule: "", status: "", keyword: "" };
     const dates = [];
     for (let i = 0; i < 7; i++) dates.push(addDays(dataEnd, -i));
 
+    if (focus && /^\d{4}-\d{2}-\d{2}$/.test(task.day)) {
+      viewState.date = task.day;
+      if (!dates.includes(task.day)) dates.push(task.day);
+    }
     const METRIC_LABEL = {
       revenue: "营业额", orders: "订单量", traffic: "客流", avg_ticket: "客单价", table_turnover: "翻台率", conversion_rate: "转化率",
       waste_rate: "损耗率", revenue_chg: "营业额变化", orders_chg: "订单量变化", traffic_chg: "客流变化", ticket_chg: "客单价变化",
@@ -660,13 +757,15 @@ Views.diagnosis = {
         <div class="toolbar-group">
           <span class="toolbar-label">诊断日期</span>
           <select class="select" id="dg-date">${dates.map((d) => `<option value="${d}">${dateCN(d)} ${weekdayCN(d)}${d === dataEnd ? "（数据截止日）" : ""}</option>`).join("")}</select>
-          <span class="tag tag-gray">范围：${escapeHtml(scopeLabel())}</span>
+          <span class="tag tag-gray">范围：${escapeHtml(focus ? focus.name+" · "+focus.id : scopeLabel())}</span>
+          ${focus ? '<button class="btn btn-sm" id="dg-back">返回明细</button>' : ""}
         </div>
         <div class="toolbar-group">
           <button class="btn" id="dg-rules-toggle">诊断规则（<span id="dg-rule-count">6</span>）</button>
           <button class="btn btn-primary" id="dg-run">${ICON.refresh}<span>重新扫描诊断</span></button>
         </div>
       </div>
+      ${focus ? '<section class="store-finding" id="dg-focus" aria-live="polite">正在核对本店异常记录…</section>' : ""}
       <div class="mini-stats" id="dg-stats">${[1, 2, 3, 4, 5].map(() => `<div class="mini-stat"><div class="skeleton" style="height:14px;width:60%"></div><div class="skeleton" style="height:26px;width:50%;margin-top:8px"></div></div>`).join("")}</div>
       <div class="grid g-1-2 mb14">
         <div class="panel"><div class="panel-head"><div><h3 class="panel-title"><span class="bar"></span>主因分布</h3><div class="panel-sub">命中规则条数（同一门店可命中多条）</div></div></div><div class="panel-body"><div class="chart-box short" id="dg-cause-chart"></div></div></div>
@@ -678,7 +777,7 @@ Views.diagnosis = {
           <div class="filter-bar">
             <select class="select" id="dg-f-sev"><option value="">全部严重度</option><option value="高">高</option><option value="中">中</option><option value="低">低</option></select>
             <select class="select" id="dg-f-rule"><option value="">全部主因类型</option></select>
-            <select class="select" id="dg-f-status"><option value="">全部状态</option><option value="待处理">待处理</option><option value="已采纳">已采纳</option><option value="已忽略">已忽略</option></select>
+            <select class="select" id="dg-f-status"><option value="">全部状态</option><option value="待处理">待处理</option><option value="已采纳">已采纳</option><option value="已忽略">已忽略</option><option value="已执行">已执行</option></select>
             <input class="input" id="dg-f-kw" placeholder="搜索门店 / 城市 / 编号" />
             <button class="btn btn-sm btn-ghost" id="dg-f-reset">重置筛选</button>
             <button class="btn btn-sm" id="dg-export" title="按当前日期、范围与筛选条件导出 CSV">${ICON.download}<span>导出 CSV</span></button>
@@ -692,12 +791,17 @@ Views.diagnosis = {
       </div>
     </div>`;
 
+    $("#dg-date").value = viewState.date;
+    if (focus) {
+      if (!task.restore) $("#dg-back").textContent = "返回看板";
+      $("#dg-back").onclick = () => switchView(task.origin, {restore:task.restore});
+    }
     let summary = null;
     let records = [];
     let rules = [];
 
     const fmtEvidenceRow = (m, t, b, c) => {
-      if (m === "revenue") return { v: fmtNum(t), b: fmtNum(b), c: fmtPct(c) };
+      if (m === "revenue") return { v: fmtNum(t,2), b: fmtNum(b,2), c: fmtPct(c) };
       if (m === "orders" || m === "traffic") return { v: fmtNum(t), b: fmtNum(b), c: fmtPct(c) };
       if (m === "avg_ticket") return { v: "¥" + Number(t || 0).toFixed(1), b: "¥" + Number(b || 0).toFixed(1), c: fmtPct(c) };
       if (m === "table_turnover") return { v: Number(t || 0).toFixed(2), b: Number(b || 0).toFixed(2), c: fmtPct(c) };
@@ -749,6 +853,7 @@ Views.diagnosis = {
     };
 
     const statusTag = (st) => {
+      if (st === "已执行") return `<span class="tag tag-ok">已执行</span>`;
       if (st === "已采纳") return `<span class="tag tag-ok">已采纳</span>`;
       if (st === "已忽略") return `<span class="tag tag-gray">已忽略</span>`;
       return `<span class="tag tag-orange">待处理</span>`;
@@ -769,7 +874,7 @@ Views.diagnosis = {
       const list = filteredRecords();
       $("#dg-records-sub").textContent = `共 ${records.length} 条记录${list.length !== records.length ? `，筛选后 ${list.length} 条` : ""} · 点击“详情”查看证据与处置建议，可采纳/忽略/推送店长`;
       if (!list.length) {
-        $("#dg-records-table").innerHTML = `<div class="table-empty">${records.length ? "没有符合筛选条件的记录" : "该范围当日没有命中异常规则的门店，经营整体平稳。"}</div>`;
+        $("#dg-records-table").innerHTML = `<div class="table-empty">${records.length ? "没有符合筛选条件的记录" : "该日期没有异常记录，请核对数据是否已上报和扫描。"}</div>`;
         return;
       }
       const rows = list.map((r) => {
@@ -778,7 +883,7 @@ Views.diagnosis = {
           <td><div class="cell-strong">${escapeHtml(r.store_name)}</div><div class="small muted">${escapeHtml(r.store_id)} · ${escapeHtml(r.region)}·${escapeHtml(r.city)} · ${escapeHtml(r.store_format)}</div></td>
           <td><span class="tag tag-purple">${escapeHtml(r.rule_name)}</span><div class="small muted" style="margin-top:3px">${escapeHtml(r.cause_category)}</div></td>
           <td>${sevTag(r.severity)}</td>
-          <td class="right">${fmtNum((r.target || {}).revenue)}</td>
+          <td class="right">${fmtNum((r.target || {}).revenue,2)}</td>
           <td class="right ${chgClass(chg.revenue_chg)}">${fmtPct(chg.revenue_chg)}</td>
           <td class="right ${chgClass(chg.traffic_chg)}">${fmtPct(chg.traffic_chg)}</td>
           <td class="right ${chgClass(chg.ticket_chg)}">${fmtPct(chg.ticket_chg)}</td>
@@ -786,8 +891,8 @@ Views.diagnosis = {
           <td>${statusTag(r.status)}</td>
           <td><div class="cell-actions">
             <button class="link-btn" data-act="detail" data-id="${r.id}">详情</button>
-            ${r.adopted !== true ? `<button class="link-btn ok" data-act="adopt" data-id="${r.id}">采纳</button>` : ""}
-            ${r.adopted !== false ? `<button class="link-btn warn" data-act="ignore" data-id="${r.id}">忽略</button>` : ""}
+            ${r.status !== "已执行" && r.adopted !== true ? `<button class="link-btn ok" data-act="adopt" data-id="${r.id}">采纳</button>` : ""}
+            ${r.status !== "已执行" && r.adopted !== false ? `<button class="link-btn warn" data-act="ignore" data-id="${r.id}">忽略</button>` : ""}
             <button class="link-btn orange" data-act="push" data-id="${r.id}">推送</button>
           </div></td>
         </tr>`;
@@ -892,8 +997,16 @@ Views.diagnosis = {
         <div class="rule-sugg"><b>处置建议：</b>${escapeHtml(r.suggestion)}</div>`;
       const modal = openModal({
         title: "诊断详情与证据", body, size: "modal-lg",
-        footer: `${r.adopted !== true ? `<button class="btn btn-soft" id="md-adopt">采纳建议</button>` : ""}${r.adopted !== false ? `<button class="btn" id="md-ignore">忽略</button>` : ""}<button class="btn" id="md-push">推送企业微信</button><button class="btn btn-primary" id="md-close">关闭</button>`,
+        footer: `${r.status !== "已执行" && r.adopted !== true ? `<button class="btn btn-soft" id="md-adopt">采纳建议</button>` : ""}${r.status !== "已执行" && r.adopted !== false ? `<button class="btn" id="md-ignore">忽略</button>` : ""}<button class="btn" id="md-push">推送企业微信</button><button class="btn btn-primary" id="md-close">关闭</button>`,
       });
+      if (["待处理","已采纳"].includes(r.status)) {
+        const log = document.createElement("button");
+        log.className = "btn btn-primary";
+        log.textContent = "记录已执行措施";
+        log.onclick = () => Followups.record({store_id:r.store_id,day:r.biz_date,kind:"diagnosis",
+          subject:r.rule_code,title:r.rule_name,store:r.store_name}, () => loadAll(viewState.date));
+        $(".modal-foot",modal).prepend(log);
+      }
       $("#md-close", modal).addEventListener("click", closeModal);
       const adoptBtn = $("#md-adopt", modal);
       if (adoptBtn) adoptBtn.addEventListener("click", async () => { await adoptRecord(r.id, true); closeModal(); });
@@ -905,7 +1018,7 @@ Views.diagnosis = {
     const adoptRecord = async (id, adopted) => {
       try {
         await api.patch(`/api/diagnosis/records/${id}`, { adopted });
-        toast(adopted ? "已采纳该诊断建议，计入诊断采纳率" : "已忽略该诊断建议", "ok");
+        toast(adopted ? "已采纳，执行后请在工作跟进中记录措施" : "已忽略该诊断建议", "ok");
         await loadAll(viewState.date);
       } catch (err) { toast(err.message, "err"); }
     };
@@ -928,21 +1041,41 @@ Views.diagnosis = {
 
     const loadRules = async () => {
       rules = (await api.get("/api/diagnosis/rules")).items;
+      if (!active()) return;
       renderRules();
       renderRuleOptions();
     };
 
     const loadAll = async (date) => {
-      viewState.date = date;
+      if (!active()) return;
+      const id = ++requestId;
+      if (focus) $("#dg-focus").textContent = "正在核对本店异常记录…";
       const qs = new URLSearchParams({ date });
       if (State.scope.type === "region") qs.set("region", State.scope.value);
       if (State.scope.type === "store") qs.set("store_id", State.scope.value);
+      if (focus) qs.set("store_id", focus.id);
       const [s, rec] = await Promise.all([
         api.get(`/api/diagnosis/summary?${qs.toString()}`),
         api.get(`/api/diagnosis/records?${qs.toString()}`),
       ]);
+      if (!active() || id !== requestId) return;
+      viewState.date = date;
       summary = s;
       records = rec.items || [];
+      if (focus) {
+        const box = $("#dg-focus");
+        const priority = {"高":3,"中":2,"低":1};
+        const top = task.recordId && date === task.day ? records.find(r => r.id === task.recordId && r.store_id === focus.id && r.status === "待处理") : records.filter(r => r.store_id === focus.id)
+          .sort((a,b) => priority[b.severity] - priority[a.severity])[0];
+        if (top) {
+          box.innerHTML = `<strong>优先排查 · ${escapeHtml(top.rule_name)}</strong>
+            <span>${escapeHtml(top.suggestion || "请对照历史数据核实异常原因。")}</span>
+            <button class="btn btn-sm" id="dg-evidence">查看对比数据</button>`;
+          $("#dg-evidence").onclick = () => openDetail(top.id);
+        } else {
+          box.textContent = task.recordId && date === task.day ? "该提醒已更新，请返回首页刷新。" : "该日暂无本店异常记录，请核对数据是否已上报和扫描。";
+        }
+      }
       disposeCharts();
       renderStats();
       renderCharts();
@@ -951,7 +1084,13 @@ Views.diagnosis = {
 
     // 事件绑定
     $("#dg-date").addEventListener("change", async (e) => {
-      try { await loadAll(e.target.value); } catch (err) { toast(err.message, "err"); }
+      const selected = e.target.value;
+      try { await loadAll(selected); } catch (err) {
+        if (!active() || e.target.value !== selected) return;
+        e.target.value = viewState.date;
+        if (focus) $("#dg-focus").textContent = "切换日期失败，已保留原日期的数据。";
+        toast(err.message, "err");
+      }
     });
     ["severity", "rule", "status", "keyword"].forEach((key) => {
       const map = { severity: "#dg-f-sev", rule: "#dg-f-rule", status: "#dg-f-status", keyword: "#dg-f-kw" };
@@ -968,6 +1107,7 @@ Views.diagnosis = {
       const qs = new URLSearchParams({ date: viewState.date });
       if (State.scope.type === "region") qs.set("region", State.scope.value);
       if (State.scope.type === "store") qs.set("store_id", State.scope.value);
+      if (focus) qs.set("store_id", focus.id);
       if (viewState.severity) qs.set("severity", viewState.severity);
       if (viewState.rule) qs.set("rule_code", viewState.rule);
       if (viewState.status) qs.set("status", viewState.status);
@@ -986,6 +1126,7 @@ Views.diagnosis = {
         const body = { date: viewState.date };
         if (State.scope.type === "region") body.region = State.scope.value;
         if (State.scope.type === "store") body.store_id = State.scope.value;
+        if (focus) body.store_id = focus.id;
         const res = await api.post("/api/diagnosis/run", body);
         toast(`扫描完成：${res.scanned} 家门店，命中 ${res.flagged_stores} 家（高 ${res.by_severity["高"] || 0} / 中 ${res.by_severity["中"] || 0}）`, "ok", 4200);
         await loadAll(viewState.date);
@@ -1015,15 +1156,19 @@ Views.diagnosis = {
  * 4. 排班备货
  * ===================================================================== */
 Views.schedule = {
-  async mount(root) {
+  async mount(root, task, active) {
     const opts = await api.get("/api/schedule/options" + scopeQuery());
+    if (!active()) return;
     const win = opts.window;
     const stores = opts.stores || [];
     if (!stores.length) { root.innerHTML = `<div class="panel"><div class="empty-state"><h4>当前范围没有门店</h4></div></div>`; return; }
 
     const dateList = [];
     for (let d = win.min_date; d <= win.max_date; d = addDays(d, 1)) dateList.push(d);
-    const defaultStore = stores.find((s) => s.id === State.scope.value)?.id
+    if (task && !stores.some(store => store.id === task.storeId)) {
+      throw new Error("所选门店不在可排班范围内，请返回首页核对。");
+    }
+    const defaultStore = task?.storeId || stores.find((s) => s.id === State.scope.value)?.id
       || (stores.find((s) => s.id === (State.meta.demo.manager_store || {}).id) || stores[0]).id;
     const defaultDate = win.default_date;
     const viewState = { storeId: defaultStore, date: defaultDate };
@@ -1041,15 +1186,16 @@ Views.schedule = {
               <span class="toolbar-label">门店</span>
               <select class="select" id="sc-store" style="max-width:260px">${stores.map((s) => `<option value="${escapeHtml(s.id)}">${escapeHtml(s.name)}（${escapeHtml(s.id)} · ${escapeHtml(s.city)}）</option>`).join("")}</select>
               <span class="toolbar-label" style="margin-left:6px">目标日期</span>
-              <select class="select" id="sc-date">${dateList.map((d) => `<option value="${d}">${dateLabel(d)}${d === defaultDate ? "（明天）" : ""}</option>`).join("")}</select>
+              <select class="select" id="sc-date">${dateList.map((d) => `<option value="${d}">${dateLabel(d)}${d === defaultDate ? "（默认）" : ""}</option>`).join("")}</select>
               <button class="btn btn-primary" id="sc-generate">${ICON.refresh}<span>生成排班与备货建议</span></button>
             </div>
             <div class="date-quick" id="sc-quick">
-              <button data-date="${win.min_date}">明天</button>
+              <button data-date="${win.min_date}">${dateCN(win.min_date)}</button>
               ${dateList.filter((d) => holidayOf(d)).slice(0, 1).map((d) => `<button data-date="${d}">${holidayOf(d).name}（${dateCN(d)}）</button>`).join("")}
             </div>
           </div>
-          <div class="small muted">模型：近 28 天同星期客流均值 × 近 7 日趋势系数 × 节假日系数 → 分时订单 → 三班次人手与短保食材采购建议；企业微信推送${State.meta.wecom.mode === "webhook" ? "已接入 Webhook" : "当前为模拟推送并留痕"}。</div>
+          ${task ? '<button id="sc-back" class="btn btn-sm">返回明细</button>' : ""}
+          <details class="small muted"><summary>建议怎么算？</summary>近 28 天同星期客流均值 × 近 7 日趋势系数 × 节假日系数 → 分时订单 → 三班次人手与短保食材采购建议；企业微信推送${State.meta.wecom.mode === "webhook" ? "已接入 Webhook" : "当前为模拟推送并留痕"}。</details>
         </div>
       </div>
       <div id="sc-result"></div>
@@ -1059,6 +1205,11 @@ Views.schedule = {
       </div>
     </div>`;
 
+    if (task) {
+      if (!task.restore) $("#sc-back").textContent = "返回看板";
+      $("#sc-back").onclick = () => switchView(task.origin, {restore:task.restore});
+    }
+    let requestId = 0;
     $("#sc-store").value = viewState.storeId;
     $("#sc-date").value = viewState.date;
 
@@ -1094,7 +1245,12 @@ Views.schedule = {
         <td class="right ${s.gap > 0 ? "gap-pos" : s.gap < 0 ? "gap-neg" : ""}">${s.gap > 0 ? "+" + s.gap : s.gap}</td>
         <td class="small muted">${escapeHtml(s.note)}</td>
       </tr>`).join("");
-      const purchaseRows = (adv.purchase || []).map((p) => `<tr>
+      const ingredient = task && adv.store_id === task.storeId && adv.biz_date === defaultDate ? task.ingredient : null;
+      const match = ingredient && (adv.purchase || []).find(p => p.ingredient === ingredient);
+      const amount = match && Number.isFinite(match.suggested_purchase) ?
+        (match.suggested_purchase > 0 ? "建议采购 "+match.suggested_purchase+" "+match.unit : "建议暂不采购") :
+        "建议中没有该食材的采购量，请核对库存";
+      const purchaseRows = (adv.purchase || []).map((p) => `<tr class="${p === match ? "focus-stock" : ""}">
         <td><span class="cell-strong">${escapeHtml(p.ingredient)}</span> <span class="small muted">${escapeHtml(p.category)}</span></td>
         <td class="right">${fmtNum(p.stock_qty, p.unit === "个" ? 0 : 1)} ${escapeHtml(p.unit)}</td>
         <td class="right ${p.stock_days < 0.8 ? "up" : ""}">${Number(p.stock_days).toFixed(1)} 天</td>
@@ -1105,6 +1261,10 @@ Views.schedule = {
       const wecomLabel = State.meta.wecom.mode === "webhook" ? "推送企业微信" : "推送企业微信（模拟）";
 
       wraps.innerHTML = `
+        ${ingredient ? `<section class="stock-advice" aria-live="polite">
+          <strong>${escapeHtml(ingredient)} · ${escapeHtml(amount)}</strong>
+          <span>${escapeHtml(adv.store_name)} · 备货日 ${escapeHtml(adv.biz_date)} · ${escapeHtml(task.day)} 库存提示：${escapeHtml(task.risk)}</span>
+          <span>下单前请核实最新结存和在途采购量。</span></section>` : ""}
         <div class="panel mb14">
           <div class="panel-head"><div><h3 class="panel-title"><span class="bar"></span>${escapeHtml(adv.store_name)}｜${dateFullCN(adv.biz_date)}</h3>
             <div class="panel-sub">${escapeHtml(adv.region)} · ${escapeHtml(adv.store_format || "")} · ${holidayText} · 近 7 日趋势系数 ×${Number(adv.trend_factor).toFixed(2)} · 生成方式：${adv.model_mode === "rule" ? "规则模板" : adv.model_mode === "dify" ? "Dify 工作流" : "通义千问"}</div></div>
@@ -1219,7 +1379,10 @@ Views.schedule = {
         </div>`).join("");
         $$(".history-item", box).forEach((el) => el.addEventListener("click", async () => {
           try {
+            if ($("#sc-generate").disabled) return;
+            const id = ++requestId;
             const adv = await api.get(`/api/schedule/advice/${el.dataset.advice}`);
+            if (!active() || id !== requestId) return;
             enrichAdvice(adv);
             viewState.storeId = adv.store_id;
             viewState.date = adv.biz_date;
@@ -1234,22 +1397,29 @@ Views.schedule = {
     };
 
     const generate = async () => {
+      if (!active() || $("#sc-generate").disabled) return;
+      const id = ++requestId;
       const storeId = $("#sc-store").value;
       const date = $("#sc-date").value;
       viewState.storeId = storeId; viewState.date = date;
       const btn = $("#sc-generate");
+      disposeCharts();
       btn.disabled = true;
       btn.innerHTML = `<span class="spinner"></span><span>生成中…</span>`;
       $("#sc-result").innerHTML = `<div class="panel"><div class="loading-block"><span class="spinner dark"></span><span>正在计算客流预测、分时人手与备货建议…</span></div></div>`;
       try {
         const adv = await api.post("/api/schedule/advice", { store_id: storeId, date });
-        disposeCharts();
+        if (!active() || id !== requestId) return;
         renderAdvice(adv);
         await loadHistory();
       } catch (err) {
+        if (!active() || id !== requestId) return;
+        if (!$("#sc-history .history-item")) await loadHistory();
+        if (!active() || id !== requestId) return;
         $("#sc-result").innerHTML = `<div class="panel"><div class="empty-state"><h4>生成失败</h4><p>${escapeHtml(err.message)}</p></div></div>`;
         toast(err.message, "err");
       } finally {
+        if (!active() || id !== requestId) return;
         btn.disabled = false;
         btn.innerHTML = `${ICON.refresh}<span>生成排班与备货建议</span>`;
       }
@@ -1258,12 +1428,20 @@ Views.schedule = {
     $("#sc-generate").addEventListener("click", generate);
     $("#sc-quick").addEventListener("click", (e) => {
       const btn = e.target.closest("button[data-date]");
-      if (!btn) return;
+      if (!btn || $("#sc-generate").disabled) return;
       $("#sc-date").value = btn.dataset.date;
       generate();
     });
 
-    await loadHistory();
+    for (const field of [$("#sc-store"), $("#sc-date")]) {
+      field.onchange = () => {
+        ++requestId;
+        disposeCharts();
+        $("#sc-result").replaceChildren();
+        $("#sc-generate").disabled = false;
+        $("#sc-generate").textContent = "生成排班与备货建议";
+      };
+    }
     await generate();
   },
 };
@@ -1272,14 +1450,15 @@ Views.schedule = {
  * 5. 经营复盘
  * ===================================================================== */
 Views.review = {
-  async mount(root) {
+  async mount(root, task, active) {
+    let request = 0;
+    const current = id => active() && id === request;
     const meta = State.meta;
     const viewState = {
       scopeType: State.role === "manager" ? "store" : "region",
       scopeValue: State.scope.value,
       period: "daily",
     };
-    const defaultType = State.role === "manager" ? "store" : "region";
     if (viewState.scopeType === "store" && !meta.stores.some((s) => s.id === viewState.scopeValue)) viewState.scopeValue = meta.demo.manager_store.id;
 
     root.innerHTML = `<div class="view">
@@ -1328,7 +1507,14 @@ Views.review = {
       sel.value = viewState.scopeValue;
     };
 
+    const selection = () => ({
+      scope_type: viewState.scopeType,
+      scope_value: viewState.scopeType === "group" ? "" : viewState.scopeValue,
+      period_type: viewState.period
+    });
+    const matches = report => Object.entries(selection()).every(([k,v]) => report[k] === v);
     const renderReport = (report) => {
+      if (!matches(report)) throw new Error("报告范围或周期已变化，请重新选择");
       const st = report.stats || {};
       const chg = st.changes || {};
       const target = st.target || {};
@@ -1338,15 +1524,15 @@ Views.review = {
         <div class="report-top">
           <div class="r-title">${ICON.doc} ${escapeHtml(report.title)} <span class="tag tag-gray">${report.model_mode === "rule" ? "规则模板" : report.model_mode === "dify" ? "Dify 工作流" : "通义千问"}</span></div>
           <div class="flex gap8">
-            <button class="btn btn-sm" id="rv-copy">${ICON.copy}<span>复制 Markdown</span></button>
-            <button class="btn btn-sm" id="rv-download">${ICON.download}<span>下载 Markdown</span></button>
+            <button class="btn btn-sm" id="rv-copy">${ICON.copy}<span>复制报告</span></button>
+            <button class="btn btn-sm" id="rv-download">${ICON.download}<span>下载报告</span></button>
             <button class="btn btn-sm" id="rv-print">打印 / 导出 PDF</button>
           </div>
         </div>
         <div class="report-doc-body">
           <div class="report-stats">
-            <div class="report-stat"><div class="label">${st.period_type === "weekly" ? "本周" : "当日"}营业额</div><div class="value">${fmtMoney(target.revenue)}</div><div class="small ${chgClass(chg.revenue_chg)}">${fmtPct(chg.revenue_chg)} vs ${st.period_type === "weekly" ? "前 7 天" : "同星期基线"}</div></div>
-            <div class="report-stat"><div class="label">覆盖门店</div><div class="value">${st.store_count || "—"}<small style="font-size:12px;font-weight:500;color:var(--muted)"> 家</small></div><div class="small muted">${escapeHtml(st.start)} ~ ${escapeHtml(st.end)}</div></div>
+            <div class="report-stat"><div class="label">${st.period_type === "weekly" ? "近7天" : "当日"}营业额</div><div class="value">${target.revenue == null ? "—" : "¥"+fmtNum(target.revenue,2)}</div><div class="small ${chgClass(chg.revenue_chg)}">${fmtPct(chg.revenue_chg)}（较${st.period_type === "weekly" ? "前7天" : "同期均值"}）</div></div>
+            <div class="report-stat"><div class="label">覆盖门店</div><div class="value">${st.store_count || "—"}${st.scope_count > st.store_count ? "/"+st.scope_count : ""}<small style="font-size:12px;font-weight:500;color:var(--muted)"> 家</small></div><div class="small muted">${escapeHtml(st.start)}${st.start === st.end ? "" : " 至 "+escapeHtml(st.end)}</div></div>
             <div class="report-stat"><div class="label">异常门店 / 高风险</div><div class="value">${anomaly.flagged_stores || 0}<small style="font-size:12px;font-weight:500;color:var(--red)"> / ${anomaly.high_stores || 0}</small></div><div class="small muted">诊断记录 ${anomaly.records || 0} 条</div></div>
             <div class="report-stat"><div class="label">排班建议推送</div><div class="value">${st.pushed_count || 0}<small style="font-size:12px;font-weight:500;color:var(--muted)"> / ${st.advice_count || 0}</small></div><div class="small muted">已推送 / 已生成</div></div>
           </div>
@@ -1354,13 +1540,13 @@ Views.review = {
         </div>
       </div>`;
       $("#rv-copy").addEventListener("click", async () => {
-        try { await navigator.clipboard.writeText(report.content_md); toast("已复制 Markdown 全文", "ok"); }
+        try { await navigator.clipboard.writeText(report.content_md); toast("已复制报告 全文", "ok"); }
         catch (e) { toast("复制失败，请手动复制", "warn"); }
       });
       $("#rv-download").addEventListener("click", async () => {
         try {
           const name = await downloadFile(`/api/review/reports/${report.id}/export`, { fallback: `经营复盘_${report.title}.md` });
-          toast(`已下载 Markdown：${name}`, "ok");
+          toast(`已下载报告：${name}`, "ok");
         } catch (err) { toast(err.message, "err"); }
       });
       $("#rv-print").addEventListener("click", () => window.print());
@@ -1369,148 +1555,98 @@ Views.review = {
     const emptyDoc = () => {
       $("#rv-doc-wrap").innerHTML = `<div class="panel"><div class="empty-state">
         <div class="icon">${ICON.doc}</div><h4>还没有复盘报告</h4>
-        <p>选择范围与周期后点击“生成复盘报告”。报告将汇总经营概览、异常诊断摘要、排班备货执行与行动建议，并沉淀为可追溯记录。</p>
-        <p style="margin-top:14px"><button class="btn btn-primary" id="rv-empty-gen">生成第一份复盘</button></p>
+        <p>生成报告后可查看销售、异常门店和行动建议。</p>
+        <p style="margin-top:14px"><button class="btn btn-primary" id="rv-empty-gen">生成报告</button></p>
       </div></div>`;
       const b = $("#rv-empty-gen");
       if (b) b.addEventListener("click", generate);
     };
 
+    const showHistory = async (reportId, scroll) => {
+      const id = ++request;
+      try {
+        const report = await api.get("/api/review/reports/"+reportId);
+        if (!current(id)) return;
+        renderReport(report);
+        if (scroll) $("#rv-doc-wrap").scrollIntoView({block:"start"});
+      } catch (err) {
+        if (current(id)) {emptyDoc();toast(err.message,"err");}
+      }
+    };
+
     const loadHistory = async (autoLoad = false) => {
+      const id = ++request;
       const box = $("#rv-history");
       try {
-        const data = await api.get("/api/review/reports?limit=12");
-        const items = data.items || [];
-        if (!items.length) { box.innerHTML = `<div class="table-empty">暂无历史报告</div>`; if (!autoLoad) emptyDoc(); return items; }
+        const data = await api.get("/api/review/reports?"+new URLSearchParams({...selection(),limit:12}));
+        if (!current(id)) return;
+        const items = (data.items || []).filter(matches);
+        if (!items.length) { box.innerHTML = `<div class="table-empty">暂无历史报告</div>`; if (autoLoad) emptyDoc(); return; }
         box.innerHTML = items.map((it, idx) => `<div class="history-item" data-report="${it.id}">
           <div class="h-main"><div class="h-title">${escapeHtml(it.title)}</div><div class="h-sub">${escapeHtml((it.created_at || "").replace("T", " "))} · ${it.model_mode === "rule" ? "规则模板" : it.model_mode === "dify" ? "Dify" : "通义千问"} · 异常门店 ${(it.stats || {}).anomaly ? it.stats.anomaly.flagged_stores : 0} 家</div></div>
           <span class="tag ${it.period_type === "weekly" ? "tag-teal" : "tag-low"}">${it.period_type === "weekly" ? "周报" : "日报"}</span>
           ${idx === 0 ? `<span class="tag tag-orange">最新</span>` : ""}
         </div>`).join("");
-        $$(".history-item", box).forEach((el) => el.addEventListener("click", async () => {
-          try { renderReport(await api.get(`/api/review/reports/${el.dataset.report}`)); document.querySelector("#rv-doc-wrap").scrollIntoView({ behavior: "smooth", block: "start" }); }
-          catch (err) { toast(err.message, "err"); }
-        }));
-        return items;
-      } catch (err) { box.innerHTML = `<div class="table-empty">历史加载失败：${escapeHtml(err.message)}</div>`; return []; }
+        $$(".history-item", box).forEach(el => el.onclick = () => showHistory(el.dataset.report,true));
+        if (autoLoad) await showHistory(items[0].id,false);
+      } catch (err) {
+        if (!current(id)) return;
+        box.textContent = "历史加载失败："+err.message;
+        if (autoLoad) emptyDoc();
+      }
     };
 
+    const buttonLabel = () => {
+      const button=$("#rv-generate");
+      button.disabled=false;
+      button.innerHTML=ICON.doc+"<span>"+(viewState.period==="daily"?"生成日报":"生成周报")+"</span>";
+    };
+    const reload = () => {
+      buttonLabel();
+      $("#rv-doc-wrap").innerHTML = loadingHtml("正在查找对应报告…");
+      $("#rv-history").innerHTML = loadingHtml("加载历史…");
+      loadHistory(true);
+    };
     const generate = async () => {
+      const id = ++request;
+      $("#rv-history").innerHTML = loadingHtml("生成后更新历史…");
       const btn = $("#rv-generate");
       btn.disabled = true;
       btn.innerHTML = `<span class="spinner"></span><span>生成中…</span>`;
       $("#rv-doc-wrap").innerHTML = `<div class="panel"><div class="loading-block"><span class="spinner dark"></span><span>正在汇总经营指标、异常诊断与行动建议…</span></div></div>`;
       try {
-        const report = await api.post("/api/review/generate", {
-          scope_type: viewState.scopeType,
-          scope_value: viewState.scopeType === "group" ? "" : viewState.scopeValue,
-          period_type: viewState.period,
-        });
+        const report = await api.post("/api/review/generate", selection());
+        if (!current(id)) return;
         renderReport(report);
-        await loadHistory(false);
-        toast("复盘报告已生成并沉淀", "ok");
+        $("#rv-doc-wrap .r-title").insertAdjacentHTML("beforeend", ' <span class="tag tag-ok" role="status">已保存</span>');
       } catch (err) {
+        if (!current(id)) return;
         emptyDoc();
         toast(err.message, "err");
-      } finally {
-        btn.disabled = false;
-        btn.innerHTML = `${ICON.doc}<span>生成复盘报告</span>`;
       }
+      buttonLabel();
+      loadHistory(false);
     };
 
+    $("#rv-scope-type").value = viewState.scopeType;
     renderScopeValue();
-    if (limitedAccount) $("#rv-scope-type").disabled = true;
+    if (limitedAccount) $("#rv-scope-type").disabled = $("#rv-scope-value").disabled = true;
     $("#rv-scope-type").addEventListener("change", (e) => {
       viewState.scopeType = e.target.value;
       if (viewState.scopeType === "region") viewState.scopeValue = State.scope.type === "region" ? State.scope.value : meta.demo.ops_region;
       if (viewState.scopeType === "store") viewState.scopeValue = State.scope.type === "store" ? State.scope.value : meta.demo.manager_store.id;
       renderScopeValue();
+      reload();
     });
-    $("#rv-scope-value").addEventListener("change", (e) => { viewState.scopeValue = e.target.value; });
+    $("#rv-scope-value").addEventListener("change", (e) => { viewState.scopeValue = e.target.value; reload(); });
     $$("#rv-period .seg-btn").forEach((b) => b.addEventListener("click", () => {
+      if (viewState.period === b.dataset.period) return;
       viewState.period = b.dataset.period;
+      reload();
       $$("#rv-period .seg-btn").forEach((x) => x.classList.toggle("active", x === b));
     }));
     $("#rv-generate").addEventListener("click", generate);
 
-    const items = await loadHistory(true);
-    if (items.length) {
-      try { renderReport(await api.get(`/api/review/reports/${items[0].id}`)); }
-      catch (err) { emptyDoc(); }
-    } else {
-      emptyDoc();
-    }
-  },
-};
-
-/* =====================================================================
- * 6. 知识库
- * ===================================================================== */
-Views.knowledge = {
-  async mount(root) {
-    const viewState = { docType: "", q: "" };
-    root.innerHTML = `<div class="view">
-      <div class="kb-hero">
-        <h2>经营知识库</h2>
-        <p>指标口径、诊断规则 SOP、巡店标准、营销规范与排班备货指引，统一沉淀、可检索、可引用。</p>
-        <div class="kb-search">
-          <input class="input" id="kb-q" placeholder="搜索口径或规范，例如：损耗率、折扣审批、翻台率、巡店标准…" />
-          <button class="btn btn-primary" id="kb-search-btn" style="height:40px;border-radius:11px">${ICON.search}<span>检索</span></button>
-        </div>
-      </div>
-      <div class="kb-filters" id="kb-filters"></div>
-      <div id="kb-grid" class="kb-grid">${loadingHtml("加载知识库…")}</div>
-    </div>`;
-
-    const typeTagClass = (t) => ({ "指标口径": "tag-low", "规则说明": "tag-purple", "巡店标准": "tag-teal", "营销规范": "tag-orange", "排班指引": "tag-ok", "备货指引": "tag-mid", "经营方法": "tag-gray" }[t] || "tag-gray");
-
-    const renderFilters = (types) => {
-      const all = ["", ...types];
-      $("#kb-filters").innerHTML = all.map((t) => `<button class="kb-filter ${viewState.docType === t ? "active" : ""}" data-type="${escapeHtml(t)}">${t === "" ? "全部" : escapeHtml(t)}</button>`).join("");
-      $$(".kb-filter").forEach((b) => b.addEventListener("click", () => { viewState.docType = b.dataset.type; load(); }));
-    };
-
-    const load = async () => {
-      const grid = $("#kb-grid");
-      grid.innerHTML = loadingHtml("检索中…");
-      const qs = new URLSearchParams();
-      if (viewState.docType) qs.set("doc_type", viewState.docType);
-      if (viewState.q) qs.set("q", viewState.q);
-      try {
-        const data = await api.get("/api/knowledge/docs" + (qs.toString() ? "?" + qs.toString() : ""));
-        renderFilters(data.doc_types || []);
-        const items = data.items || [];
-        if (!items.length) {
-          grid.innerHTML = `<div class="panel" style="grid-column:1/-1"><div class="empty-state"><div class="icon">${ICON.search}</div><h4>没有找到匹配的知识文档</h4><p>换个关键词试试，例如“损耗率”“折扣审批”“排班”“巡店”。</p></div></div>`;
-          return;
-        }
-        grid.innerHTML = items.map((d) => `<div class="kb-card" data-doc="${d.id}">
-          <div class="kb-top"><span class="tag ${typeTagClass(d.doc_type)}">${escapeHtml(d.doc_type)}</span>${d.score !== null && d.score !== undefined && viewState.q ? `<span class="small faint">相关度 ${Number(d.score).toFixed(1)}</span>` : ""}</div>
-          <h4>${escapeHtml(d.title)}</h4>
-          <div class="kb-snippet">${escapeHtml(d.snippet || "")}</div>
-          <div class="kb-foot"><span>来源：${escapeHtml(d.source)}</span><div class="kb-tags">${String(d.tags || "").split(",").filter(Boolean).slice(0, 4).map((t) => `<span class="kb-tag">${escapeHtml(t)}</span>`).join("")}</div></div>
-        </div>`).join("");
-        $$(".kb-card", grid).forEach((card) => card.addEventListener("click", async () => {
-          const doc = items.find((x) => String(x.id) === card.dataset.doc);
-          if (!doc) return;
-          try {
-            const full = await api.get(`/api/knowledge/docs/${doc.id}`);
-            openModal({
-              title: full.title, size: "modal-lg",
-              body: `<div class="flex gap8 wrap mb14"><span class="tag ${typeTagClass(full.doc_type)}">${escapeHtml(full.doc_type)}</span><span class="tag tag-gray">来源：${escapeHtml(full.source)}</span>${String(full.tags || "").split(",").filter(Boolean).map((t) => `<span class="kb-tag">${escapeHtml(t)}</span>`).join("")}</div><div class="kb-content">${escapeHtml(full.content)}</div>`,
-              footer: `<button class="btn btn-primary" id="kb-modal-close">关闭</button>`,
-            });
-            $("#kb-modal-close").addEventListener("click", closeModal);
-          } catch (err) { toast(err.message, "err"); }
-        }));
-      } catch (err) {
-        grid.innerHTML = `<div class="panel" style="grid-column:1/-1"><div class="empty-state"><h4>知识库加载失败</h4><p>${escapeHtml(err.message)}</p></div></div>`;
-      }
-    };
-
-    const search = () => { viewState.q = $("#kb-q").value.trim(); load(); };
-    $("#kb-search-btn").addEventListener("click", search);
-    $("#kb-q").addEventListener("keydown", (e) => { if (e.key === "Enter") search(); });
-    await load();
+    reload();
   },
 };

@@ -206,3 +206,52 @@ def test_schedule_uses_observed_hourly_traffic(isolated):
     result = scheduling.generate_advice(isolated,sid,target,use_llm=False,persist=False)
     assert sum(h["traffic"] for h in result["hourly"] if h["hour"]!=13)==0
     assert result["forecast_traffic"]>0
+
+def test_live_scope_amounts_stock_and_permissions(isolated):
+    from fastapi import HTTPException
+    from app.api.overview import live
+    from app.schemas import Scope
+    sync.run_sync(SyncRequest())
+    ids = list(isolated.scalars(select(Store.id)))
+    isolated.info["scope"] = Scope(type="store", value=ids[0])
+    one = live(detail=True, db=isolated)
+    assert one["stores"] == 1 and one["stock"] == 7
+    assert {i["id"] for i in one["items"] + one["sales"]} == {ids[0]}
+    assert round(sum(h["revenue"] for h in one["hours"]), 2) == one["revenue"]
+    assert one["orders"] == sum(h["orders"] for h in one["hours"])
+    assert metrics.fmt_money_exact(one["revenue"]) == f'¥{one["revenue"]:,.2f}'
+    assert metrics.fmt_money_exact(77.12) == "¥77.12"
+    with pytest.raises(HTTPException) as err:
+        live(store_id=ids[1], detail=True, db=isolated)
+    assert err.value.status_code == 403
+    isolated.info.clear()
+    all_stores = live(detail=True, db=isolated)
+    assert len(all_stores["sales"]) == 3 and all_stores["stock"] == 21
+    assert all_stores["low_stores"] == len({r["id"] for r in all_stores["items"] if r["risk"] == "low"})
+    assert all_stores["over_stores"] == len({r["id"] for r in all_stores["items"] if r["risk"] == "over"})
+    isolated.query(Version).filter_by(source="inventory", store_id=ids[0]).delete()
+    isolated.commit()
+    assert live(db=isolated)["timing"]["sources"]["inventory"]["stale"]
+
+
+def test_source_plan_gate_and_next_tick(isolated, monkeypatch):
+    from fastapi import HTTPException
+    from app.api.sync import PlanInput, update_plan
+    from app.services.sync_plan import next_tick, plans
+    from app.services.scheduler import SchedulerService
+    from pydantic import ValidationError
+    plan = PlanInput(source="inventory", active=False, minutes=10)
+    monkeypatch.setattr(SchedulerService,"running",property(lambda _: False))
+    with pytest.raises(HTTPException) as err:
+        update_plan(plan, isolated)
+    assert err.value.status_code == 409
+    monkeypatch.setattr(SchedulerService,"running",property(lambda _: True))
+    update_plan(plan, isolated)
+    isolated.expire_all()
+    assert plans(isolated)["inventory"] == {"active":False,"minutes":10}
+    assert plans(isolated)["pos"]["active"]
+    for invalid in (0, 1441):
+        with pytest.raises(ValidationError):
+            PlanInput(source="pos", active=True, minutes=invalid)
+    assert next_tick(datetime(2026,1,1,23,59),7) == datetime(2026,1,2)
+    assert next_tick(datetime(2026,1,1,10,5),5) == datetime(2026,1,1,10,10)

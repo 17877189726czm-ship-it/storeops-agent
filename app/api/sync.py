@@ -1,5 +1,9 @@
 """数据接入中心。"""
 from datetime import date
+from typing import Literal
+from pydantic import BaseModel, Field
+from ..sync_models import SyncPlan
+from ..services.sync_plan import timing
 
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import func, select
@@ -19,14 +23,30 @@ def status(db: Session = Depends(get_db)):
     tasks = db.scalars(select(Task).order_by(Task.id.desc()).limit(30)).all()
     today = db.scalars(select(Task).where(Task.started_at >= date.today())).all()
     done = [t for t in today if t.status != "running"]
-    return dict(enabled=settings.sync_enabled, scheduled=settings.scheduler_enabled and settings.sync_enabled,
+    info = timing(db)
+    return dict(enabled=settings.sync_enabled, scheduled=info["scheduler"], timing=info,
                 today=date.today(), stores=db.scalar(select(func.count()).select_from(Store)),
                 tasks=[serialize(t) for t in tasks],
                 checkpoints={cp.source:cp.stamp for cp in db.scalars(select(Checkpoint))},
-                intervals={"pos":settings.pos_minutes,"inventory":settings.inventory_minutes},
+                intervals={k:v["minutes"] for k,v in info["sources"].items()},
                 runs=len(today),success=sum(t.status=="success" for t in done),finished=len(done),
                 writes=sum(t.inserted_count+t.updated_count for t in today),
                 errors=sum(t.failed_count for t in today))
+
+
+class PlanInput(BaseModel):
+    source: Literal["pos","inventory"]
+    minutes: int = Field(ge=1, le=1440, strict=True)
+    active: bool = Field(strict=True)
+
+
+@router.post("/plan")
+def update_plan(payload: PlanInput, db: Session = Depends(get_db)):
+    if not timing(db)["scheduler"]:
+        raise HTTPException(409, "请先在服务端开启接入和定时调度")
+    db.merge(SyncPlan(**payload.model_dump()))
+    db.commit()
+    return timing(db)
 
 
 @router.get("/tasks/{task_id}")

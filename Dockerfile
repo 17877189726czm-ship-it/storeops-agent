@@ -8,13 +8,13 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+COPY requirements.lock .
+RUN pip install --no-cache-dir -r requirements.lock && pip check
 
 COPY app ./app
 COPY dify/prompts ./dify/prompts
 COPY static ./static
-COPY main.py ./
+COPY main.py LICENSE THIRD_PARTY_NOTICES.md ./
 COPY .env.example ./.env.example
 
 # 容器内必须监听 0.0.0.0；本地直接运行时 main.py 默认 127.0.0.1

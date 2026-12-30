@@ -5,7 +5,7 @@ import json
 import re
 from datetime import date, timedelta
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from ..cache import cache
@@ -18,7 +18,6 @@ from .metrics import (
     fmt_pct,
     fmt_pp,
     get_baseline_same_weekday,
-    get_latest_date,
     get_prev_period,
     get_store_scope,
 )
@@ -105,7 +104,7 @@ def _review_snapshots(db: Session, stores: list[Store], start: date, end: date):
     if current is None:
         return None, None, []
     if start == end:
-        prev, _ = get_baseline_same_weekday(db, start, store_ids=store_ids, store_map=store_map)
+        prev, _ = get_baseline_same_weekday(db, start, store_ids=list(target), store_map=store_map)
         baseline = aggregate_snapshots(list(prev.values())) if prev else None
     else:
         baseline, prev = period(*get_prev_period(start, end))
@@ -174,21 +173,22 @@ def generate_review(
         报告字典（含 content_md / stats / model_mode）
     """
     gateway = gateway or llm_gateway
-    latest = get_latest_date(db)
-    end = end_date or latest
-    if period_type == "weekly":
-        start = end - timedelta(days=6)
-    else:
-        start = end
     stores, scope_label = _load_scope_stores(db, scope_type, scope_value)
     if not stores:
         raise ValueError(f"范围内没有门店：{scope_type}/{scope_value}")
+    end = end_date or db.scalar(select(func.max(DailyMetric.biz_date)).where(
+        DailyMetric.store_id.in_([s.id for s in stores]), DailyMetric.biz_date <= date.today()))
+    if not end:
+        raise ValueError("所选范围暂无经营数据")
+    start = end - timedelta(days=6) if period_type == "weekly" else end
 
     target, base, store_changes = _review_snapshots(db, stores, start, end)
     if target is None:
         raise ValueError(f"{start} ~ {end} 范围内没有经营数据，无法生成复盘")
     changes = compute_changes(target, base) if base else {}
-    store_ids = [s.id for s in stores]
+    store_ids = [item["store_id"] for item in store_changes]
+    covered = len(store_ids)
+    coverage = f"{covered} 家" if covered == len(stores) else f"{covered}/{len(stores)} 家（部分上报）"
 
     # 异常诊断汇总
     recs = list(db.scalars(select(DiagnosisRecord).where(
@@ -227,7 +227,7 @@ def generate_review(
     lines: list[str] = []
     lines.append(f"# {title}")
     lines.append("")
-    lines.append(f"> 报告周期：{start.isoformat()} ~ {end.isoformat()} ｜ 覆盖门店：{len(stores)} 家 ｜ 数据来源：POS / 库存系统（口径见知识库《核心经营指标口径说明》）")
+    lines.append(f"> 报告周期：{start.isoformat()} ~ {end.isoformat()} ｜ 覆盖门店：{coverage} ｜ 数据来源：POS / 库存系统（口径见知识库《核心经营指标口径说明》）")
     lines.append("")
     lines.append("## 一、经营概览")
     lines.append("")
@@ -303,7 +303,7 @@ def generate_review(
     stats = {
         "scope_type": scope_type, "scope_value": scope_value, "scope_label": scope_label,
         "period_type": period_type, "start": start.isoformat(), "end": end.isoformat(),
-        "store_count": len(stores),
+        "store_count": covered, "scope_count": len(stores),
         "target": target, "baseline": base, "changes": {k: v for k, v in changes.items() if v is not None},
         "anomaly": {
             "flagged_stores": len(flagged_stores), "records": len(recs), "high_stores": len(high_stores),
@@ -318,7 +318,7 @@ def generate_review(
     # 避免整篇重写耗时过长（实测整篇润色 ~52s、输出 2300+ tokens，且易改写口径或漏表格）与数字漂移。
     if use_llm:
         facts = {
-            "scope": scope_label, "period": f"{start.isoformat()} ~ {end.isoformat()}", "store_count": len(stores),
+            "scope": scope_label, "period": f"{start.isoformat()} ~ {end.isoformat()}", "store_count": covered, "scope_count": len(stores),
             "period_type": "日报（单日对比同星期基线）" if period_type == "daily" else "周报（对比紧邻上一周期）",
             "kpi": {k: target.get(k) for k in ("revenue", "orders", "traffic", "avg_ticket", "table_turnover", "conversion_rate", "waste_rate")},
             "changes": {k: v for k, v in changes.items() if v is not None},
@@ -369,11 +369,19 @@ def report_to_dict(report: ReviewReport, with_content: bool = True) -> dict:
     return data
 
 
-def list_reports(db: Session, limit: int = 20) -> list[dict]:
+def list_reports(db: Session, limit: int = 20, *, scope_type: str | None = None,
+                 scope_value: str | None = None, period_type: str | None = None) -> list[dict]:
     stmt = select(ReviewReport)
     scope = db.info.get("scope")
     if scope:
         stmt = stmt.filter_by(scope_type=scope.type, scope_value=scope.value)
+    # Keep account restrictions and apply the UI selection before limiting history.
+    if scope_type is not None:
+        stmt = stmt.filter_by(scope_type=scope_type)
+    if scope_value is not None:
+        stmt = stmt.filter_by(scope_value=scope_value)
+    if period_type is not None:
+        stmt = stmt.filter_by(period_type=period_type)
     reports = list(db.scalars(stmt.order_by(ReviewReport.created_at.desc(), ReviewReport.id.desc()).limit(limit)).all())
     return [report_to_dict(r, with_content=False) for r in reports]
 

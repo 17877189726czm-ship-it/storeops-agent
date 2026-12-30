@@ -1,6 +1,8 @@
 """经营复盘路由。"""
 from __future__ import annotations
 
+from typing import Literal
+
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import Response
 from sqlalchemy.orm import Session
@@ -35,9 +37,12 @@ def generate(payload: ReviewRequest, db: Session = Depends(get_db)) -> dict:
 
 
 @router.get("/reports")
-def reports(limit: int = Query(default=20, ge=1, le=50), db: Session = Depends(get_db)) -> dict:
+def reports(limit: int = Query(default=20, ge=1, le=50), db: Session = Depends(get_db),
+            scope_type: Literal["group", "region", "store"] | None = None,
+            scope_value: str | None = None, period_type: Literal["daily", "weekly"] | None = None) -> dict:
     """历史复盘报告列表。"""
-    items = review_service.list_reports(db, limit=limit)
+    items = review_service.list_reports(db, limit=limit, scope_type=scope_type,
+                                        scope_value=scope_value, period_type=period_type)
     return {"total": len(items), "items": items}
 
 

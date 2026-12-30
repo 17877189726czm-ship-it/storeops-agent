@@ -106,3 +106,22 @@ def test_export_knowledge(tmp_path):
     for file, doc in zip(files, KNOWLEDGE_DOCS):
         content = file.read_text(encoding="utf-8")
         assert doc["title"] in content and doc["content"].strip() in content
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_incomplete_schedule_does_not_expose_internal_fields(client, monkeypatch, partial):
+    execute = workflows.execute
+
+    def missing_schedule(db, tool, *args, **kwargs):
+        if tool == "schedule":
+            raise KeyError("private-field")
+        return execute(db, tool, *args, **kwargs)
+
+    monkeypatch.setattr(workflows, "execute", missing_schedule)
+    query = "昨天S0001营业额是多少，明天怎么排班" if partial else "S0001明天排班建议"
+    result = ask(client, query)
+    assert result["status"] == ("partial" if partial else "failed")
+    assert result["steps"][-1]["error"] == "KeyError"
+    assert "返回数据不完整" in result["answer_md"]
+    assert "private-field" not in str(result)
+    assert ("¥" in result["answer_md"]) == partial

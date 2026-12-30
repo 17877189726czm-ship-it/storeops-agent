@@ -1,3 +1,12 @@
+# StoreOps Agent v1.1.0 · 本地发行版
+
+- 原创部分采用 MIT 许可，随包附第三方声明和组件完整性检查。
+- 首页增加两分钟演示、工作流全图和部署入口，历史文档归档。
+- 执行记录增加三阶段耗时，离线看板支持本地 JSON 报告。
+- 优化小语料热检索，增加同步字段校验和跨店回归。
+- 同步请求现在拒绝额外字段和纯空白筛选，请调用方按字段约定提交。
+- 增加 Windows Python 3.13 依赖锁、文档完整性验证和容器验收任务。
+
 # StoreOps Agent v1.0.0
 
 首个 Windows 源码发行版，提供本地合成数据演示和 S0145 店长云端联调两种模式。
@@ -8,6 +17,6 @@
 
 ## 安装
 
-下载附件中的 StoreOps ZIP 和配套 SHA256 文件，按包内 PHASE20C.md 验证并解压。在项目根目录创建 Python 3.13 虚拟环境，安装 requirements.txt 后运行 StoreOps-Local.cmd。
+下载附件中的 StoreOps ZIP 和配套 SHA256 文件，用 Get-FileHash 核对 SHA256 后解压。在项目根目录创建 Python 3.13 虚拟环境，安装 requirements.txt 后运行 StoreOps-Local.cmd。
 
-本版不含模型密钥、数据库快照和 ngrok 授权。云端版需要单独配置，见 PHASE20B.md。自动化验收覆盖 Python、前端交互及离线业务评测，未执行生产部署。
+本版不含模型密钥、数据库快照和 ngrok 授权。云端版需要单独配置，见 docs/deployment.md。自动化验收覆盖 Python、前端交互及离线业务评测，未执行生产部署。

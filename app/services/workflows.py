@@ -6,12 +6,16 @@ from copy import deepcopy
 from datetime import date, timedelta
 from uuid import uuid4
 
+import httpx
+
+from .. import monitoring
+from ..auth import log_metadata
 from ..cache import cache
 from ..config import settings
 from ..models import QaLog, Store, WorkflowRun
 from . import qa, dialogue
 from .metrics import get_data_start, get_latest_date
-from .nlu import cn_to_int, parse_with_rules
+from .nlu import cn_to_int, metric_followup, parse_with_rules
 from .tool_executor import REGISTRY, Params, execute, scoped
 from .workflow_gateway import Plan, Evidence, choose, retrieve
 
@@ -67,7 +71,7 @@ def compatible(proposed, expected):
             (proposed.sort,proposed.rank_by)==(expected.sort,expected.rank_by)))
 
 
-def citations(db,q,trace,local_only):
+def citations(db,q,trace,local_only,scope=None):
     if not local_only and settings.workflow_dataset_key and settings.workflow_dataset_id:
         t = time.perf_counter()
         try:
@@ -80,14 +84,118 @@ def citations(db,q,trace,local_only):
             trace.append(dict(step="retrieval",provider="dify",status="failed",
                               error=type(exc).__name__,ms=round((time.perf_counter()-t)*1000)))
     start = time.perf_counter()
-    refs = qa._exec_knowledge(db,q,get_latest_date(db)).get("citations",[])
+    refs = qa._exec_knowledge(db,q,get_latest_date(db),scope).get("citations",[])
     trace.append(dict(step="retrieval",provider=refs[0].get("retrieval","bm25") if refs else "local",
                       chunks=[r.get("chunk_id") for r in refs],status="success" if refs else "empty",
                       ms=round((time.perf_counter()-start)*1000)))
     return refs
 
 
-def run(db,payload,*,local_only=True, standard=False):
+def single_store_context(sid, role, scope, latest):
+    """常规问数转排班或复盘时，仅承接同一权限范围内的单店查询。"""
+    state = cache.get_json("qa:session:" + sid) or {}
+    if state.get("role") != role or state.get("scope") != scope or state.get("latest") != str(latest):
+        return {}
+    prior = state.get("last_parsed") or {}
+    if prior.get("intent") not in ("metric_query", "diagnose", "inventory", "metric_trend"):
+        return {}
+    filters = prior.get("filters") or {}
+    ids = filters.get("store_ids") or ([scope["value"]] if scope["type"] == "store" else [])
+    if len(ids) != 1 or not prior.get("date_range"):
+        return {}
+    return dict(store=ids[0], filters=filters, tasks=["query"],
+                date_range=prior["date_range"], metrics=prior.get("metrics") or ["revenue"])
+
+
+def _apply_history(db, q, parsed, explicit, history, scope, choice, sections):
+    """就地补齐追问条件。显式选择优先，排名追问和单店追问分别处理。"""
+    explicit_store = qa._resolve_store_mentions(db,q,parsed)
+    if choice in ("value", "change"):
+        for key in ("date_range", "filters", "metrics", "limit"):
+            parsed[key] = deepcopy(history[key])
+        parsed["condition"] = history.get("condition")
+        explicit["limit"] = True
+    previous_top = history.get("top", [])
+    ordinal = re.search(r"第([一二两三四五六七八九十0-9]+)(?:名|家)", q)
+    if ordinal and not explicit_store and not explicit["filters"] and not re.search("排行|排名|最高|最低", q):
+        pos = cn_to_int(ordinal[1]) or 0
+        if not 1 <= pos <= len(previous_top):
+            sections.append("上一轮没有对应名次，请先查询门店排名或指定门店。")
+        else:
+            explicit_store = previous_top[pos-1]
+            parsed["filters"]["store_ids"] = [explicit_store]
+    action = dialogue.action_followup(q)
+    follow = bool(history and (
+        ordinal or action or metric_followup(q)
+        or re.search("该店|这家|它的|刚才|上面|那家|继续|^为什么|^那|^再|^只看|^换成|^改成|^同一家|^上周呢|^明天.*(排班|备货)", q)
+    ))
+    if (not explicit_store and not explicit["filters"] and scope["type"] != "store"
+            and re.search("这家|该店|那家|同一家", q) and not history.get("store")):
+        sections.append("请指定门店编号，或用“第一名”“第二家”选择刚才的排名结果。")
+    if follow and not explicit["filters"] and not explicit_store and history.get("filters"):
+        parsed["filters"] = deepcopy(history["filters"])
+    rank_follow = (follow and not action and history.get("tasks", [])[:1] == ["rank"]
+                   and not explicit_store and not re.search("这家|该店|那家|同一家|它的|为什么|排班|备货|诊断|原因|这间", q))
+    if follow and not rank_follow and not explicit_store and not explicit["filters"] and history.get("store"):
+        parsed["filters"]["store_ids"]=[history["store"]]
+    if follow and explicit["filters"] and not explicit_store:
+        old = history.get("filters", {})
+        new = parsed["filters"]
+        if not new["regions"] and not new["cities"]:
+            new["regions"], new["cities"] = old.get("regions", []), old.get("cities", [])
+        if not new["formats"] and "只看" in q:
+            new["formats"] = old.get("formats", [])
+    if follow and not explicit["time"]:
+        parsed["date_range"]=history["date_range"]
+    if follow and not explicit["metrics"]:
+        parsed["metrics"]=history["metrics"]
+    return explicit_store, follow, rank_follow
+
+
+def _task_params(db, task, query, active, day, target, schedule_date, multiple, explicit_time):
+    """营业日用于查历史数据，目标日只用于排班与预测。"""
+    if task in ("schedule", "forecast", "diagnosis") and not target:
+        raise ValueError("请先指定门店，或说明要按哪个指标选择一家门店。")
+    start = date.fromisoformat(active["date_range"]["start"])
+    if task == "diagnosis" and start != day:
+        raise ValueError("单店归因请指定一个营业日。")
+    target_date = None
+    if task in ("schedule", "forecast"):
+        if schedule_date:
+            target_date = schedule_date
+        elif multiple:
+            target_date = date.today() + timedelta(days=2 if "后天" in query else 1)
+        else:
+            target_date = qa._schedule_target_date(db, query, active)
+    return Params(
+        query=query,
+        date=None if task == "inventory" and not explicit_time else day,
+        period="weekly" if "周报" in query or (day - start).days == 6 else "daily",
+        target_date=target_date,
+    )
+
+
+def _plan_text(task, store_name, schedule_day, output):
+    """组装排班或预测说明，不修改工具返回的数据。"""
+    if task=="forecast":
+        return (
+            f"**{store_name} · {schedule_day} 预测**\n\n"
+            f"预计客流 {output['forecast_traffic']:,} 人，订单 {output['forecast_orders']:,} 单，"
+            f"营业额 ¥{output['forecast_revenue']:,.2f}。预测值仅供排班备货参考。"
+        )
+    text = output.get("answer_md") or output.get("summary") or output["content_md"]
+    if task=="schedule":
+        text = f"**{store_name} · {schedule_day}**\n\n"+text
+        text += "\n\n" + "\n".join(
+            f"- {s['name']}（{s['time']}）建议 {s['suggested']} 人，当前 {s['current']} 人"
+            for s in output["shifts"])
+        buys = [f"{x['ingredient']} {x['suggested_purchase']:g}{x['unit']}"
+                for x in output["purchase"] if x["suggested_purchase"] > 0]
+        text += "\n\n**建议采购** " + ("、".join(buys) or "暂无需要补货的食材")
+    return text
+
+
+def run(db, payload, *, local_only=True, standard=False):
     original = payload.query.strip()
     q = dialogue.DECLINE.sub("下降最多", original)
     if not q:
@@ -107,10 +215,15 @@ def run(db,payload,*,local_only=True, standard=False):
         history = {}
     if history.get("scope")!=scope or history.get("role")!=payload.role:
         history = {}
+    if standard and not history and dialogue.action_followup(q):
+        history = single_store_context(sid, payload.role, scope, latest)
+    context_done = time.perf_counter()
     pending = history.get("pending")
     choice = dialogue.choice(q, pending)
     next_pending = None
     trace, sections, refs, evidence = [], [], [], []
+    if cache.degraded and not history and dialogue.needs_context(q):
+        sections.append(dialogue.MISSING_CONTEXT)
     if choice == "cancel":
         sections.append("已取消周排名，请指定需要比较的时间范围。")
     elif choice == "schedule":
@@ -122,6 +235,8 @@ def run(db,payload,*,local_only=True, standard=False):
         sections.append("请先指定一个排班日期。")
     if schedule_date:
         q = dialogue.FUTURE.sub("", q)
+    if reason := dialogue.unsupported_metric(q):
+        sections.append(reason)
     if choice == "schedule":
         schedule_date = date.fromisoformat(history["target_date"])
     if dialogue.NEIGHBOR.search(q):
@@ -137,44 +252,15 @@ def run(db,payload,*,local_only=True, standard=False):
     except ValueError:
         parsed,explicit = parse_with_rules("",latest)
         sections.append("无效日期，请核对月份和天数。")
-    explicit_store = qa._resolve_store_mentions(db,q,parsed)
-    if choice in ("value", "change"):
-        for key in ("date_range", "filters", "metrics", "limit"):
-            parsed[key] = deepcopy(history[key])
-        parsed["condition"] = history.get("condition")
-        explicit["limit"] = True
-    previous_top = history.get("top", [])
-    ordinal = re.search(r"第([一二两三四五六七八九十0-9]+)(?:名|家)", q)
-    if ordinal and not explicit_store and not explicit["filters"] and not re.search("排行|排名|最高|最低", q):
-        pos = cn_to_int(ordinal[1]) or 0
-        if not 1 <= pos <= len(previous_top):
-            sections.append("上一轮没有对应名次，请先查询门店排名或指定门店。")
-        else:
-            explicit_store = previous_top[pos-1]
-            parsed["filters"]["store_ids"] = [explicit_store]
-    follow = bool(history and (ordinal or re.search("该店|这家|它的|刚才|上面|那家|继续|^为什么|^那|^再|^只看|^换成|^改成|^同一家|^上周呢|^明天.*(排班|备货)",q)))
-    if (not explicit_store and not explicit["filters"] and scope["type"] != "store"
-            and re.search("这家|该店|那家|同一家", q) and not history.get("store")):
-        sections.append("请指定门店编号，或用“第一名”“第二家”选择刚才的排名结果。")
-    if follow and not explicit["filters"] and not explicit_store and history.get("filters"):
-        parsed["filters"] = deepcopy(history["filters"])
-    rank_follow = (follow and history.get("tasks", [])[:1] == ["rank"]
-                   and not explicit_store and not re.search("这家|该店|那家|同一家|它的|为什么|排班|备货|诊断|原因|这间", q))
-    if follow and not rank_follow and not explicit_store and not explicit["filters"] and history.get("store"):
-        parsed["filters"]["store_ids"]=[history["store"]]
-    if follow and explicit["filters"] and not explicit_store:
-        old = history.get("filters", {})
-        new = parsed["filters"]
-        if not new["regions"] and not new["cities"]:
-            new["regions"], new["cities"] = old.get("regions", []), old.get("cities", [])
-        if not new["formats"] and "只看" in q:
-            new["formats"] = old.get("formats", [])
-    if follow and not explicit["time"]:
-        parsed["date_range"]=history["date_range"]
-    if follow and not explicit["metrics"]:
-        parsed["metrics"]=history["metrics"]
+    explicit_store, follow, rank_follow = _apply_history(
+        db, q, parsed, explicit, history, scope, choice, sections,
+    )
     expected = rules(q,parsed)
-    if choice == "schedule":
+    if dialogue.adjacent_days(q) and explicit["metrics"]:
+        yesterday = str(date.today() - timedelta(days=1))
+        parsed["date_range"] = dict(start=yesterday, end=yesterday, label="昨天")
+        expected = Plan(tasks=["compare"])
+    elif choice == "schedule":
         expected = Plan(tasks=["schedule"])
     elif choice in ("value", "change"):
         expected = Plan(tasks=["rank"], rank_by=choice, sort=history["sort"] if pending == "week" else "asc")
@@ -203,6 +289,8 @@ def run(db,payload,*,local_only=True, standard=False):
                 parsed["limit"] = history["limit"]
             if not explicit["condition"] and not explicit["metrics"]:
                 parsed["condition"] = history.get("condition")
+        elif previous == "compare" and metric_followup(q):
+            expected = Plan(tasks=["compare"])
         elif previous == "trend" and not explicit["time"]:
             expected = Plan(tasks=["trend"])
         elif expected.tasks == ["clarify"]:
@@ -227,8 +315,9 @@ def run(db,payload,*,local_only=True, standard=False):
         parsed["date_range"] = dict(start=str(day), end=str(day), label=str(day))
     shops = scoped(db,scope,parsed)
     target = shops[0].id if len(shops)==1 else ""
+    rules_done = time.perf_counter()
     plan = expected
-    ranked_ids = previous_top if follow and not explicit["filters"] else []
+    ranked_ids = history.get("top", []) if follow and not explicit["filters"] else []
     if "rank" in expected.tasks and len(expected.tasks)>1 and explicit["limit"] and parsed["limit"]>1:
         sections.append("后续诊断或排班需要一家门店，请指定门店或只选择排名第一家。")
     if sections or expected.tasks[0] in ("reject","clarify"):
@@ -259,26 +348,17 @@ def run(db,payload,*,local_only=True, standard=False):
                         active["limit"]=1
                     parsed["limit"]=active["limit"]
                 if task=="knowledge":
-                    refs = citations(db,q,trace,local_only)
+                    refs = citations(db,q,trace,local_only,scope)
                     if not refs:
                         raise ValueError("暂无相关知识依据。")
-                    text = "\n\n".join(f"《{r['title']}》 {r['snippet']}" for r in refs)
+                    text = "\n\n".join(f"《{r['title']}》" + (f" V{r['version']}" if r.get("version") else "") + f" {r['snippet']}" for r in refs)
                     output = {}
                 else:
                     if task == "schedule" and schedule_date and not target and sections:
                         next_pending = "schedule"
                         raise ValueError(f"请先指定门店，回复门店编号即可继续生成 {schedule_date} 的排班建议。")
-                    if task in ("schedule","forecast","diagnosis") and not target:
-                        raise ValueError("请先指定门店，或说明要按哪个指标选择一家门店。")
-                    if task=="diagnosis" and active["date_range"]["start"]!=str(day):
-                        raise ValueError("单店归因请指定一个营业日。")
-                    schedule_day = None
-                    if task in ("schedule", "forecast"):
-                        schedule_day = schedule_date or (date.today()+timedelta(days=2 if "后天" in q else 1) if len(plan.tasks)>1 else qa._schedule_target_date(db,q,parsed))
-                    weekly = "周报" in q or (day-date.fromisoformat(active["date_range"]["start"])).days == 6
-                    params = Params(query=q,date=day if task!="inventory" or explicit["time"] else None,
-                                    period="weekly" if weekly else "daily",
-                                    target_date=schedule_day)
+                    params = _task_params(db, task, q, active, day, target,
+                                          schedule_date, len(plan.tasks) > 1, explicit["time"])
                     step["metrics"] = active["metrics"][:3]
                     step["date"] = str(day)
                     output = execute(db,TOOLS[task],params,scope,parsed=active)
@@ -293,30 +373,28 @@ def run(db,payload,*,local_only=True, standard=False):
                             target=top[0]["store_id"]
                     if task=="diagnosis":
                         cause = output["facts"].get("matched",[])
-                        refs = citations(db,(cause[0]["cause"] if cause else "经营异常")+" 巡店 排查",trace,local_only)
-                    if task=="forecast":
-                        step["target_date"] = str(schedule_day)
-                        output["answer_md"] = (
-                            f"**{db.get(Store,target).name} · {schedule_day} 预测**\n\n"
-                            f"预计客流 {output['forecast_traffic']:,} 人，订单 {output['forecast_orders']:,} 单，"
-                            f"营业额 ¥{output['forecast_revenue']:,.2f}。预测值仅供排班备货参考。"
-                        )
-                    text = output.get("answer_md") or output.get("summary") or output["content_md"]
-                    if task=="schedule":
-                        text = f"**{db.get(Store,target).name} · {schedule_day}**\n\n"+text
-                        text += "\n\n" + "\n".join(
-                            f"- {s['name']}（{s['time']}）建议 {s['suggested']} 人，当前 {s['current']} 人"
-                            for s in output["shifts"])
-                        buys = [f"{x['ingredient']} {x['suggested_purchase']:g}{x['unit']}"
-                                for x in output["purchase"] if x["suggested_purchase"] > 0]
-                        text += "\n\n**建议采购** " + ("、".join(buys) or "暂无需要补货的食材")
-                        step["target_date"] = str(schedule_day)
+                        refs = citations(db,(cause[0]["cause"] if cause else "经营异常")+" 巡店 排查",trace,local_only,scope)
+                    if task in ("schedule", "forecast"):
+                        step["target_date"] = str(params.target_date)
+                        text = _plan_text(task, db.get(Store, target).name, params.target_date, output)
+                    else:
+                        text = output.get("answer_md") or output.get("summary") or output["content_md"]
                     chart = chart or output.get("chart")
                     table = table or output.get("table")
                 step["store_id"]=target
                 sections.append("## "+TITLES[task]+"\n\n"+text)
                 evidence.append(next((l[:160] for l in text.splitlines() if l.strip() and not l.startswith(("#","|",">"))),TITLES[task]))
-            except (ValueError,KeyError,PermissionError) as exc:
+            except (TimeoutError, httpx.TimeoutException) as exc:
+                status = "partial" if sections else "failed"
+                step.update(status="failed", error=type(exc).__name__)
+                sections.append(f"**{TITLES[task]}** 查询超时，请稍后重试。")
+                break
+            except KeyError as exc:
+                status = "partial" if sections else "failed"
+                step.update(status="failed", error=type(exc).__name__)
+                sections.append(f"**{TITLES[task]}** 返回数据不完整，请稍后重试。")
+                break
+            except (ValueError, PermissionError) as exc:
                 status="partial" if sections else "clarify"
                 step["status"]="blocked"
                 step["error"]=type(exc).__name__
@@ -336,14 +414,20 @@ def run(db,payload,*,local_only=True, standard=False):
         trace.append(dict(step="plan", provider="rule", status="blocked", ms=0))
     if not local_only and evidence and status=="success" and narrative=="rule":
         trace.append(dict(step="summary",provider="rule",status="success",ms=0))
-    elapsed=round((time.perf_counter()-begin)*1000)
+    finished = time.perf_counter()
+    elapsed=round((finished-begin)*1000)
+    timings = {
+        "context": round(1000*(context_done-begin), 2),
+        "rules": round(1000*(rules_done-context_done), 2),
+        "execution": round(1000*(finished-rules_done), 2),
+    }
     options = {"low": ("最低", "降幅最大"), "week": ("确认", "取消")}
     suggestions = [dict(type="ask", label=item, query=item) for item in options.get(next_pending, ())]
     if schedule_date:
         parsed["target_date"] = str(schedule_date)
     parsed.update(tasks=plan.tasks,selected_store=target,sort=plan.sort,rank_by=plan.rank_by)
     answer="\n\n".join(sections)
-    log=QaLog(query=original,session_id=sid,role=payload.role,intent="workflow",parsed_json=json.dumps(parsed,ensure_ascii=False),
+    log=QaLog(query=original,session_id=sid,role=payload.role,intent="workflow",parsed_json=json.dumps(log_metadata(db, parsed),ensure_ascii=False),
               answer=answer[:4000],mode=mode,narrative_mode=narrative,hit=status=="success",latency_ms=elapsed)
     db.add(log)
     db.flush()
@@ -355,14 +439,21 @@ def run(db,payload,*,local_only=True, standard=False):
             scope=scope, role=payload.role, local_only=local_only, latest=str(latest),
             pending=next_pending, target_date=parsed.get("target_date"),
             top=[] if next_pending else ranked_ids, store="" if next_pending else target,
-            condition=parsed["condition"], filters=parsed["filters"], date_range=parsed["date_range"],
+            condition=parsed["condition"], filters=parsed["filters"],
+            # 计划日期只用于预测，随后复盘仍沿用上一轮的实际营业日。
+            date_range=(history["date_range"] if follow and history.get("store") == target
+                        and plan.tasks in (["schedule"], ["forecast"]) else parsed["date_range"]),
             metrics=parsed["metrics"], tasks=plan.tasks, limit=parsed["limit"],
             sort=plan.sort, rank_by=plan.rank_by,
         )
         cache.set_json(session_key, state, ttl=600 if next_pending else 3600)
     elif pending:
         cache.delete(session_key)
-    cache.invalidate_prefix("overview:")
-    return dict(workflow_id=uid,log_id=log.id,session_id=sid,intent="workflow",mode=mode,narrative_mode=narrative,
+    cache.invalidate_prefix("qa-stats:")
+    attempted = {e["step"] for e in trace if e["provider"] in ("dify", "qwen")
+                 and e["step"] != "retrieval" and e["status"] == "failed"}
+    recovered = {e["step"] for e in trace if e["provider"] in ("dify", "qwen") and e["status"] == "success"}
+    monitoring.finish_qa(log.id, "workflow_fallback" if attempted - recovered else None, status, timings)
+    return dict(workflow_id=uid,timings=timings,log_id=log.id,session_id=sid,intent="workflow",mode=mode,narrative_mode=narrative,
                 status=status,hit=log.hit,parsed=parsed,answer_md=answer,chart=chart,table=table,steps=trace,
                 citations=refs,suggestions=suggestions,scope_note="",footnotes=qa._footnotes(latest),latency_ms=elapsed)

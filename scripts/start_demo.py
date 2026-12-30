@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 def start():
     path = ROOT/"data"/"store_ops_http.db"
     path.parent.mkdir(exist_ok=True)
-    env = dict(os.environ, DATABASE_URL="sqlite:///"+path.as_posix(), SYNC_ENABLED="true",
+    env = dict(os.environ, DATABASE_URL="sqlite:///"+path.as_posix(), SYNC_ENABLED="true", SYNC_DEMO="true", STOREOPS_SKIP_DOTENV="1",
                POS_URL="http://127.0.0.1:8001", INVENTORY_URL="http://127.0.0.1:8002",
                SYNC_API_KEY=secrets.token_hex(24), REDIS_URL="", SCHEDULER_ENABLED="true",
                WECOM_WEBHOOK_URL="", DIFY_API_KEY="", DASHSCOPE_API_KEY="", PYTHONUTF8="1")
@@ -32,7 +32,7 @@ def start():
                                       "--port",str(port),"--no-access-log"],cwd=ROOT,env=env)
             children.append(child)
             if port == web_port:
-                print(f"首次全量同步需要一些时间，启动后访问 http://127.0.0.1:{port}/#sync",flush=True)
+                print(f"首次全量同步需要一些时间，启动后访问 http://127.0.0.1:{port}/?mode=local#qa",flush=True)
                 break
             for _ in range(100):
                 if child.poll() is not None:

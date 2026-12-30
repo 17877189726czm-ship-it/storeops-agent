@@ -1,125 +1,78 @@
-# StoreOps Agent · 连锁餐饮门店经营智能体
+# StoreOps Agent
 
-[下载 v1.0.0](https://github.com/17877189726czm-ship-it/storeops-agent/releases/tag/v1.0.0) · [版本记录](CHANGELOG.md) · [下载校验与安装](PHASE20C.md)
+![连锁餐饮门店经营智能体，杭州人民广场店演示数据与同星期基线对比](docs/storeops.svg)
 
-请下载发行页的 `StoreOps-*.zip` 和同名 `.sha256` 文件。需要 Python 环境，首次使用建议选择离线演示。私有仓库仅向已授权的成员提供下载。
+[桌面演示](#桌面演示) · [快速运行](#快速运行) · [技术设计](#技术设计) · [回答质量](docs/answer-quality.md) · [工作流全图](docs/dify.svg) · [部署指南](docs/deployment.md)
 
-Windows 快速启动见 [20B 部署与安全停止](PHASE20B.md)。安装依赖后双击 `StoreOps-Local.cmd` 体验本地版。已配置 17C 的电脑可用 `StoreOps-Cloud.cmd`，会开启 ngrok 公网隧道。查看状态用 `StoreOps-Status.cmd`，结束本次启动用 `StoreOps-Stop.cmd`。
+## 桌面演示
 
-店长想知道午高峰该安排多少人，区域运营想找出营业额下滑的门店。这个项目用同一套经营指标支持两类用户，从查询数据、分析异常，到排班和复盘。
+**“昨天哪家店营业额下降最多？”** 区域运营选中华东区，系统在 4 家店中找到 2 家符合筛选条件的门店，按降幅返回第一名。接着问“为什么下降？”，就能沿用刚才的门店和日期。
 
-**本地演示**使用合成数据，无需模型密钥。首次启动生成 240 家模拟门店、84 天共 20,160 条日指标。截图为示例，实际日期随初始化时间变化。
+![区域运营查看门店实收排名、降幅和查询范围](docs/desktop-ranking.png)
 
-已有固定演示快照的开发环境可运行 `python scripts/check_dify_15i.py --report` 复验第 15 阶段。环境要求及验收范围见 [15I 离线整体验收](PHASE15I.md)。
+**怎么核对这个回答？** 杭州人民广场店 12 月 29 日实收 5,551.21 元。过去四周同星期平均实收 7,648.79 元，按 `(5551.21 ÷ 7648.79 − 1) × 100%` 计算，降幅约为 **27.4%**。同期客流下降 25.0%，客单价下降 0.7%。店长可以先查客流变化最大的时段，再核对当天的活动和人员安排。仅凭这些数字无法确定原因。
 
-8016 的店长通知默认只在本机模拟。运行 `python scripts/check_wecom_16.py` 验证通知、定时任务与店长处理回写。详见 [第 16 阶段企微通知](PHASE16.md)。
+| 店长看本店 | 区域运营追问异常 |
+| --- | --- |
+| [![店长工作台](docs/desktop-manager.png)](docs/desktop-manager.png) | [![异常门店诊断](docs/desktop-diagnosis.png)](docs/desktop-diagnosis.png) |
+| 核对营业额、库存更新时间和缺货风险 | 拆分客流、转化率和客单价的变化 |
 
-经营复盘查询次数、固定快照结果一致性与本机并发测试见 [17A 复盘查询优化](PHASE17A.md)。
+> 三张截图来自[电脑端自动化演示](scripts/desktop_journey.cjs)，使用模拟数据。店长和区域运营的查询范围不同。演示截图与本机快速启动使用不同数据集，日期和金额会有差异。
 
-MySQL 与 Redis 连接池、隔离压测及验收范围见 [17B 数据层验收](PHASE17B.md)。
+## 快速运行
 
-已有 15A 固定快照和 17B 本机环境时，使用 [17C Web 与只读网关联调](PHASE17C.md) 启动 8017 和 8018。
+Windows + Python 3.13。在 PowerShell 中执行以下命令。首次安装依赖需要联网，本地问数使用 SQLite 和规则解析，无需模型密钥。
 
-服务运行中可执行 `python scripts/check_phase17d.py`，查看 [17D 最终验收、脱敏备份与工作流检查](PHASE17D.md)。
-
-运行 `python scripts/eval_phase18.py --baseline eval/phase18_baseline.json`，查看 [18 智能体质量、检索性能与云端用量验收](PHASE18.md)。
-
-“使用效果”中可展开查看最近所选时段内最慢的五条回复，详见 [19A 慢回复排查](PHASE19A.md)。
-
-云端问数的超时窗口、重试与会话恢复见 [19B 接口超时与异常恢复](PHASE19B.md)。
-
-运行 `python scripts/monitor_phase19c.py --watch` 开启 [19C 本机服务监控与告警](PHASE19C.md)。独立运行，无需重启 8017。
-
-保持 19C 监控运行，在另一终端执行 `python scripts/check_phase19d.py`，详见 [19D 系统稳定性综合验收](PHASE19D.md)。
-
-[20A 代码审查与交付检查](PHASE20A.md) 记录了清理范围和复测方法。Docker Compose 演示端口 8000、3306、6379 默认仅绑定 127.0.0.1。
-
-## 数据从哪里来？
-
-仓库中的演示数据由程序生成，未接入任何餐饮品牌的线上系统。**切换到 MySQL 只改变存储位置，不会自动读取收银系统的订单。**
-
-| 目的 | 运行方式 | 数据来源 |
-| --- | --- | --- |
-| 看经营看板 | 默认配置运行 `python main.py` | [种子脚本](app/seed.py) 生成模拟指标 |
-| 体验同步与补数 | `python scripts/start_demo.py` | [本机模拟服务](mock_services/) 通过 HTTP 提供订单和库存 |
-| 对接自己的系统 | 按[接入指南](docs/data-integration.md)配置后运行 `python main.py` | 由使用者提供获授权的 POS 和库存接口，写入独立应用库 |
-
-接入模式仍会初始化示例诊断规则和知识文档。正式使用前请按门店实际制度核对，排班和备货建议也需要人工复核。
-
-![经营概览](docs/01_overview.png)
-
-## 快速启动
-
-在项目根目录用 Python 3.11+ 创建虚拟环境。以下命令适用于 Windows PowerShell，已使用 Python 3.13 测试应用。
-
-~~~powershell
+```powershell
+git clone https://github.com/17877189726czm-ship-it/storeops-agent.git
+Set-Location storeops-agent
 python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
-.\.venv\Scripts\python.exe main.py
-~~~
+.\.venv\Scripts\python.exe -m pip install -r requirements.lock
+.\StoreOps-Local.cmd
+```
 
-打开 [经营首页](http://127.0.0.1:8000/) 或 [接口文档](http://127.0.0.1:8000/docs)。首次加载需要等待建表和生成数据。按 Ctrl+C 停止。
+打开[本地经营问数](http://127.0.0.1:8020/?mode=local#qa)，选择区域运营，在同一会话中依次提问。
 
-默认使用 SQLite 和进程内缓存。需要接入 MySQL、Redis 或大模型时，参考 [.env.example](.env.example) 在本地新建 .env。应用启动时会建表，请使用独立空库，勿直接连接 POS 生产库。默认演示关闭登录，仅限本机使用。
+| 输入 | 观察结果 |
+| --- | --- |
+| 昨天哪家店营业额下降最多？ | 核对区域范围、排名和比较基准 |
+| 为什么下降？ | 检查门店和日期是否沿用上轮结果 |
+| 这家店的库存情况怎么样？ | 查看积压或缺货食材，核对库存时间 |
+| 明天应该怎么安排人员？ | 对照高峰时段和建议在岗人数 |
+| 帮我生成整个区域的经营复盘 | 检查范围是否从单店切回区域 |
 
-## 体验一次门店复盘
+运行 `.\StoreOps-Status.cmd` 查看状态，运行 `.\StoreOps-Stop.cmd` 停止。要观察订单和库存变化，可另行运行[模拟同步](SYNC.md)。销售和库存默认分别每 5 分钟和 15 分钟同步，实际更新时间取决于上游数据和同步结果。
 
-用同一个虚拟环境运行 `python scripts/start_phase5.py`，使用终端生成的账号进入[登录演示](http://127.0.0.1:8015/?mode=local#overview)。以下步骤可按页面分别操作。
+## 技术设计
 
-| 场景 | 试一试 | 核对重点 |
-| --- | --- | --- |
-| 区域问数 | 昨天哪家店营业额降幅最大？ | 对比日期、门店范围、降幅 |
-| 继续追问 | 那这家店的客流呢？ | 门店和日期是否沿用 |
-| 异常诊断 | 查看该店客流、客单价变化 | 将指标变化与待核实的原因分开 |
-| 排班与备货 | 查看高峰时段和库存建议 | 由店长结合实际人手和到货情况确认 |
-| 经营复盘 | 生成经营总结 | 对照原始指标核实结论 |
+```mermaid
+flowchart LR
+  UI["店长 / 区域运营"] --> API["FastAPI · 身份与范围校验"]
+  API --> R["本地规则"]
+  API --> D["可选 Dify 工作流"]
+  R --> S["经营查询与计算"]
+  D --> S
+  S --> DB[("SQLite / MySQL")]
+  S --> V["回答与 ECharts 图表"]
+```
 
-![多轮问数](docs/03_qa_followup.png)
+- **数据从哪里来？** [数据接入](docs/data-integration.md)介绍 POS 销售、库存快照和增量同步。[架构说明](docs/architecture.md)介绍权限、查询和缓存。
+- **模型负责什么？** 本地模式可独立使用。接入 Dify 时，按[配置指南](docs/dify.md)导入[工作流模板](dify/store_agent.yml)，配置自己的服务地址和令牌。经营数字由后端计算。
+- **怎么验证？** [回答质量](docs/answer-quality.md)记录问题与修复，[评测说明](docs/evaluation.md)列出样本范围、对账和故障测试，[并发测试](docs/business-performance.md)区分业务场景与耗时。样本结果仅适用于对应测试条件。
 
-<details>
-<summary>查看排班建议与经营复盘</summary>
+```powershell
+.\.venv\Scripts\python.exe scripts/check_distribution.py
+.\.venv\Scripts\python.exe -m pytest tests/test_delivery.py tests/test_desktop_journey.py
+```
 
-![排班结果](docs/08_schedule_result.png)
-![经营复盘](docs/10_review_result.png)
+## 开发与维护
 
-</details>
+| 目录 | 内容 |
+| --- | --- |
+| [app](app) · [static](static) | 后端接口、业务计算与桌面工作台 |
+| [dify](dify) · [mock_services](mock_services) | 工作流、经营知识、模拟 POS 与库存服务 |
+| [eval](eval) · [tests](tests) · [scripts](scripts) | 评测样本、回归测试、启动和维护工具 |
 
-## 系统架构
+本地演示仅供本机体验。接入业务数据前请阅读[部署指南](docs/deployment.md)和[安全说明](SECURITY.md)，配置认证并验证角色权限。
 
-~~~mermaid
-flowchart TD
-    A[浏览器与 ECharts] --> B[FastAPI 应用]
-    B --> C[本地解析与对话状态]
-    D[Dify Chatflow] --> E[独立工具网关]
-    E --> F[身份映射与范围校验]
-    C --> G[经营指标与业务服务]
-    F --> G
-    G --> H[(SQLite 或 MySQL)]
-    G --> I[进程缓存或 Redis]
-~~~
-
-经营查询使用预定义业务接口。检查问题时，可以从 [意图解析](app/services/nlu.py)、[对话状态](app/services/dialogue.py) 追到 [指标计算](app/services/metrics.py) 和 [诊断规则](app/services/diagnosis.py)。外部模型和 Dify 需要单独配置。
-
-## Dify 工作流
-
-[下载 DSL](dify/store_agent.yml) · [接入和验收说明](docs/dify.md)
-
-导出文件包含 96 个节点、95 条边，服务地址和令牌留空。节点代码保存在 [dify](dify/) 中。云端导入与真实模型调用仍需在目标环境验证。
-
-## 测试与错误分析
-
-在已安装依赖的环境执行 `python -m pytest`。本次 Windows 隔离副本运行通过 411 项测试。测试使用临时 SQLite，关闭真实外部调用。这个数字衡量回归用例通过情况，不能用作模型准确率。
-
-| 回归场景 | 可能出错的地方 | 验证方式 |
-| --- | --- | --- |
-| 单店查询后追问客流 | 丢失门店范围，误用区域汇总 | 对照返回的门店 ID、单店标记和日期 |
-| 同区域两个店长互查 | 只校验区域，泄露其他门店数据 | 分别测试本人、其他门店和未知用户 |
-| 知识查询超时 | 将服务失败解释为没有制度 | 模拟超时和空结果，检查返回状态 |
-
-参见 [网关回归用例](tests/test_dify_14e.py)、[标准问答集](eval/golden_qa.jsonl) 和 [评测脚本](scripts/eval_qa.py)。
-
-## 更多资料
-
-[开发记录](docs/development.md) · [账号权限](PHASE5.md) · [多轮对话](PHASE6.md) · [数据同步](SYNC.md)
-
-本仓库用于业务模拟与技术演示。未包含真实门店经营数据或可直接使用的服务凭据。生产部署前需独立验证身份认证、数据来源、外部服务及访问范围。
+[参与贡献](CONTRIBUTING.md) · [MIT 许可证](LICENSE) · [第三方声明](THIRD_PARTY_NOTICES.md)

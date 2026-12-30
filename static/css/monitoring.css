@@ -1,0 +1,9 @@
+.sys-monitor { margin-top: 18px; min-width: 0; overflow-wrap: anywhere; }
+.sys-monitor summary { cursor: pointer; padding: 12px 0; }
+.sys-monitor > summary { font-weight: 600; padding: 16px 20px; }
+.sys-monitor details { border-top: 1px solid #e6ebf1; font-size: 13px; line-height: 1.7; }
+.sys-monitor form { display: flex; flex-wrap: wrap; gap: 8px; }
+.sys-monitor input { flex: 1 1 295px; min-width: 0; border: 1px solid #cbd5e1; border-radius: 8px; padding: 8px; }
+.monitor-cards { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,210px),1fr)); gap: 10px; }
+.monitor-cards > div { background: #f4f8fb; border-radius: 10px; color: #46576b; padding: 14px; }
+.monitor-cards strong { display: block; color: #115e59; font-size: 19px; margin: 5px 0; }

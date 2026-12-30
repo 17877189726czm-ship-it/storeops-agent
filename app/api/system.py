@@ -11,7 +11,7 @@ from ..cache import cache
 from ..config import settings
 from .. import auth
 from ..database import get_db
-from ..models import KnowledgeDoc, Store, WecomMessage
+from ..models import Store, WecomMessage
 from ..schemas import Scope
 from ..services import knowledge as kb_service
 from ..services import llm as llm_service
@@ -153,11 +153,29 @@ def store_detail(store_id: str, db: Session = Depends(get_db)) -> dict:
 def knowledge_docs(
     doc_type: str | None = None,
     q: str | None = None,
+    compact: bool = False,
+    region: str = "", store_id: str = "",
     db: Session = Depends(get_db),
 ) -> dict:
-    docs = kb_service.list_docs(db, doc_type=doc_type, q=q)
-    doc_types = list(dict.fromkeys(d["doc_type"] for d in kb_service.list_docs(db)))
+    rows = kb_service.catalog(db,_kb_scope(region,store_id))
+    docs = kb_service.list_docs(db, doc_type=doc_type, q=q, records=rows)
+    by_id = {d.id:d for d in rows}
+    for doc in docs:
+        entry = by_id[doc["id"]]
+        for key in ("version","scope_type","scope_value","audience","starts_at","ends_at","editable","status"):
+            doc[key] = getattr(entry,key)
+        if compact:
+            doc.pop("content", None)
+    doc_types = list(dict.fromkeys([*kb_service.DOC_TYPE_ORDER, *(r.doc_type for r in rows)]))
     return {"total": len(docs), "doc_types": doc_types, "items": docs}
+
+
+def _kb_scope(region,store_id):
+    if store_id:
+        return {"type":"store","value":store_id}
+    if region:
+        return {"type":"region","value":region}
+    return None
 
 
 @router.get("/knowledge/search")
@@ -165,22 +183,19 @@ def knowledge_search(
     q: str = Query(min_length=1, max_length=200),
     doc_type: str | None = None,
     top_k: int = Query(default=3, ge=1, le=10),
+    region: str = "", store_id: str = "",
     db: Session = Depends(get_db),
 ) -> dict:
-    results = kb_service.search_docs(db, q, doc_type=doc_type, top_k=top_k)
+    results = kb_service.search_docs(db, q, doc_type=doc_type, top_k=top_k, scope=_kb_scope(region,store_id))
     return {"query": q, "total": len(results), "items": results}
 
 
 @router.get("/knowledge/docs/{doc_id}")
-def knowledge_doc_detail(doc_id: int, db: Session = Depends(get_db)) -> dict:
-    doc = db.get(KnowledgeDoc, doc_id)
-    if doc is None:
-        raise HTTPException(status_code=404, detail="文档不存在")
-    return {
-        "id": doc.id, "doc_type": doc.doc_type, "title": doc.title, "tags": doc.tags,
-        "content": doc.content, "source": doc.source,
-        "updated_at": doc.updated_at.isoformat(timespec="seconds") if doc.updated_at else None,
-    }
+def knowledge_doc_detail(doc_id: int, region: str = "", store_id: str = "", db: Session = Depends(get_db)) -> dict:
+    rows = kb_service.catalog(db,_kb_scope(region,store_id),only=doc_id)
+    if not rows:
+        raise HTTPException(404, "文档不存在或不在有效范围内")
+    return vars(rows[0])
 
 
 # ---------- 企业微信推送记录 ----------

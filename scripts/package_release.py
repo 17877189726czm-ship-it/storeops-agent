@@ -36,6 +36,7 @@ def build():
         env = dict(os.environ, STOREOPS_SKIP_DOTENV="1", PYTHONUTF8="1")
         def run(*cmd):
             subprocess.run(cmd, cwd=work, env=env, check=True)
+        run(sys.executable,"scripts/check_distribution.py")
         run(sys.executable,"scripts/storeops.py","check")
         run(sys.executable,"-m","pytest","-p","no:cacheprovider")
         run("node","--test",*map(str,sorted((work/"tests").glob("qa_*.test.cjs"))))

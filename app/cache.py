@@ -5,6 +5,7 @@ import threading
 import time
 from collections import Counter, OrderedDict
 
+from . import monitoring
 from .config import settings
 
 
@@ -39,6 +40,7 @@ class Cache:
                 self._fallback(exc)
 
     def _fallback(self, exc):
+        monitoring.cache_failure(exc)
         # 断线后本进程保持本地模式，重启后重新连接，避免反复读取旧值。
         with self._lock:
             self._redis_error = type(exc).__name__
@@ -78,12 +80,15 @@ class Cache:
         return self._lookup(key, count_miss=True)
 
     def _lookup(self, key, *, count_miss):
+        backend = self.backend
         raw = self._read(key)
         try:
             value = json.loads(raw) if raw is not None else None
         except json.JSONDecodeError:
             value = None
         if value is not None or count_miss:
+            if self.backend == backend:
+                monitoring.cache_read(backend, value is not None)
             with self._lock:
                 self._counts["hits" if value is not None else "misses"] += 1
         return value
@@ -135,7 +140,7 @@ class Cache:
         client = self._redis
         if client is not None:
             try:
-                if prefix in ("overview:", "diag:"):
+                if prefix in ("overview:", "diag:", "qa-stats:"):
                     client.incr(self._prefix + "version:" + prefix)
                 else:
                     for key in client.scan_iter(match=self._prefix + prefix + "*", count=200):
@@ -144,10 +149,27 @@ class Cache:
                 self._fallback(exc)
         with self._lock:
             self._versions[prefix] += 1
+            # 问答统计仅作为管理员总览的版本号，没有独立的数据键。
+            if prefix == "qa-stats:":
+                return count
             for key in [k for k in self._memory if k.startswith(prefix)]:
                 del self._memory[key]
                 count += 1
         return count
+
+    @property
+    def degraded(self):
+        return self._configured and self._redis is None
+
+    def ready(self):
+        """显式配置 Redis 时，内存降级不能通过部署就绪检查。"""
+        if not self._configured:
+            return True
+        client = self._redis
+        try:
+            return client is not None and bool(client.ping())
+        except Exception:
+            return False
 
     def info(self):
         with self._lock:

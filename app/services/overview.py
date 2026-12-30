@@ -7,7 +7,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from ..cache import cache
-from ..models import DailyMetric, DiagnosisRecord, KnowledgeDoc, ScheduleAdvice, WecomMessage
+from ..models import DailyMetric, DiagnosisRecord, ScheduleAdvice, WecomMessage
 from . import diagnosis as diag_service
 from . import qa as qa_service
 from .metrics import (
@@ -65,7 +65,9 @@ def get_overview(db: Session, *, region: str | None = None, store_id: str | None
     """总览数据（带 30 秒缓存，诊断扫描/问数/推送后自动失效）。"""
     latest = get_latest_date(db)
     limited = bool(db.info.get("scope"))
-    key = cache.aggregate_key("overview:", latest.isoformat(), region, store_id, limited)
+    # 店长和区域运营不展示问答统计，写入问答日志不应使其经营数据失效。
+    stats_version = None if limited else cache.aggregate_key("qa-stats:")
+    key = cache.aggregate_key("overview:", latest.isoformat(), region, store_id, limited, stats_version)
     return cache.remember(key, lambda: _build_overview(db, latest, region, store_id, limited), 30)
 
 
@@ -189,7 +191,10 @@ def _build_overview(db, latest, region, store_id, limited):
         advice_count = db.scalar(select(func.count()).select_from(ScheduleAdvice)) or 0
         pushed_count = db.scalar(select(func.count()).select_from(ScheduleAdvice).where(ScheduleAdvice.pushed.is_(True))) or 0
         wecom_count = db.scalar(select(func.count()).select_from(WecomMessage)) or 0
-        doc_count = db.scalar(select(func.count()).select_from(KnowledgeDoc)) or 0
+        from .knowledge_versions import catalog
+        scope = ({"type":"store","value":store_id} if store_id else
+                 {"type":"region","value":region} if region else None)
+        doc_count = len(catalog(db, scope))
         diag_total = db.scalar(select(func.count()).select_from(DiagnosisRecord)) or 0
         ops = {
             "qa_total": qa_stats["total"],

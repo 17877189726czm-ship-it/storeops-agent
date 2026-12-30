@@ -41,6 +41,12 @@ services:
       SEED_STORES: "240"
       SEED_DAYS: "84"
       SEED_RANDOM_SEED: "42"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import sys, urllib.request; sys.exit(urllib.request.urlopen('http://127.0.0.1:8000/readyz', timeout=4).status != 204)"]
+      interval: 10s
+      timeout: 6s
+      retries: 6
+      start_period: 60s
     depends_on:
       mysql:
         condition: service_healthy

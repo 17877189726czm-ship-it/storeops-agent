@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>StoreOps · 离线评测</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f4f7f8;color:#152d39;font:15px/1.6 "Microsoft YaHei",sans-serif}
+main{max-width:1000px;margin:auto;padding:4vh 5vw}header,section{display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap}
+header{color:#08786d;font-weight:bold;letter-spacing:1px}h1{margin:22px 0 0;font-size:30px}p{color:#526675;margin:6px 0 20px}
+article,section{background:white;border:1px solid #dce6e9;border-radius:14px;padding:18px 24px;margin:12px 0}
+article{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:18px 36px}
+b{float:right}progress{display:block;width:100%;height:12px;accent-color:#078577;margin-top:6px}
+strong{display:block;font-size:23px}small{color:#526675}label{cursor:pointer;border:1px solid #afc5c5;border-radius:8px;padding:6px 12px}
+label:focus-within{outline:2px solid teal}input{width:1px;opacity:0} @media(max-width:630px){article{grid-template-columns:1fr}}
+</style>
+<main><header>STOREOPS / 质量评测<label>载入本地报告<input type="file" id="upload" accept=".json"></label></header>
+<h1>离线回归结果</h1><p id="note" role="status">读取中…</p>
+<section id="summary"></section><article id="rows"></article>
+<p id="perf"></p><small>多个指标共用同一批用例，不合并计算准确率。检索耗时不包含云端模型或网络。报告文件只在当前浏览器中解析。</small></main>
+<script>
+const el=id=>document.getElementById(id);
+function render(r,label){
+  const entries=Object.entries(r.metrics);
+  const t=r.retrieval;
+  if(r.mode!=="offline" || !entries.length || !entries.every(([,v])=>Number.isInteger(v.passed)&&Number.isInteger(v.total)&&v.total>0&&v.passed>=0&&v.passed<=v.total)
+    || ![t.n,t.p50_ms,t.p95_ms,t.cold_ms].every(Number.isFinite))throw Error();
+  const failed=Object.keys(r.failures).length;
+  el("note").textContent=label+" · 数据截至 "+r.end+" · "+failed+" 类异常";
+  el("rows").replaceChildren();
+  el("summary").replaceChildren();
+  for(const [name,value] of [["热检索次数",t.n],["P50",t.p50_ms+" ms"],["P95",t.p95_ms+" ms"],["冷检索",t.cold_ms+" ms"]]){
+    const box=document.createElement("div"),num=document.createElement("strong");
+    num.textContent=value;box.append(name,num);el("summary").append(box);
+  }
+  for(const [key,v] of entries){
+    const box=document.createElement("div"),num=document.createElement("b"),bar=document.createElement("progress");
+    bar.max=v.total;bar.value=v.passed;bar.setAttribute("aria-label",key);
+    if(v.passed<v.total)bar.style.accentColor="#c57912";
+    num.textContent=v.passed+" / "+v.total;box.append(num,key,bar);el("rows").append(box);
+  }
+  el("perf").textContent=failed?"需复核："+Object.keys(r.failures).join("、"):"本次记录中的检查均通过。";
+}
+function invalid(){el("note").textContent="无法读取报告，请选择 eval_phase18.py 生成的 JSON。";for(const id of ["summary","rows","perf"])el(id).replaceChildren()}
+el("upload").onchange=async e=>{try{render(JSON.parse(await e.target.files[0].text()),"手动载入")}catch{invalid()}};
+fetch("quality.json").then(r=>r.json()).then(data=>{if(!el("upload").files.length)render(data,"随版本提供的固定样本")}).catch(invalid);
+</script></html>

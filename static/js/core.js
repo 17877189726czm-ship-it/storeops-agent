@@ -36,19 +36,48 @@ async function signIn() {
   });
 }
 
+async function readQaStream(resp, onPreview) {
+  const reader = resp.body.pipeThrough(new TextDecoderStream()).getReader();
+  let buffer = "";
+  try {
+    while (true) {
+      const {value, done} = await reader.read();
+      if (done) break;
+      buffer += value;
+      const lines = buffer.split("\n");
+      buffer = lines.pop();
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        const event = JSON.parse(line);
+        if (event.error) throw new Error(event.error);
+        if (typeof event.preview === "string") onPreview(event.preview);
+        if (typeof event.delta === "string") onPreview(null, event.delta);
+        if (event.result?.log_id) return event.result;
+      }
+    }
+    throw new Error("解读中断，请稍后重新查询。");
+  } finally {
+    reader.releaseLock();
+  }
+}
+
 const api = {
-  async request(path, { method = "GET", body } = {}) {
+  async request(path, { method = "GET", body, onPreview } = {}) {
     const opts = { method, headers: loginToken ? {Authorization: "Bearer " + loginToken} : {} };
     if (body !== undefined) {
       opts.headers["Content-Type"] = "application/json";
       opts.body = JSON.stringify(body);
     }
+    if (onPreview && typeof TextDecoderStream !== "undefined") opts.headers.Accept = "application/x-ndjson";
     const cloud = method === "POST" && path === "/api/workflows/chatflow";
     if (cloud) opts.signal = AbortSignal.timeout(State.chatflowWaitMs || 70000);
     let resp, data;
     try {
       resp = await fetch(path, opts);
       const ct = resp.headers.get("content-type") || "";
+      if (resp.ok && onPreview && ct.includes("application/x-ndjson")) {
+        return readQaStream(resp, onPreview);
+      }
       if (ct.includes("application/json")) {
         data = await resp.json().catch(() => null);
       } else {
@@ -76,7 +105,7 @@ const api = {
     return data;
   },
   get(path) { return this.request(path); },
-  post(path, body) { return this.request(path, { method: "POST", body: body ?? {} }); },
+  post(path, body, onPreview) { return this.request(path, { method: "POST", body: body ?? {}, onPreview }); },
   put(path, body) { return this.request(path, { method: "PUT", body }); },
   patch(path, body) { return this.request(path, { method: "PATCH", body }); },
 };
@@ -133,10 +162,10 @@ const State = {
 
 const VIEWS_META = {
   sync: { title: "数据接入中心", sub: "上游连接 · 数据补同步 · 任务日志" },
-  overview: { title: "经营总览", sub: "经营概况 · 同星期基线对比 · 智能体运行指标" },
-  qa: { title: "经营问数", sub: "用自然语言问数：指标下钻、异常归因、口径检索" },
-  diagnosis: { title: "异常诊断", sub: "规则引擎扫描“营业额—客流—客单价”异动，自动定位下滑门店与主因" },
-  schedule: { title: "排班备货", sub: "融合历史同星期客流、近 7 日趋势与节假日系数，生成分时人手与采购建议" },
+  overview: { title: "经营总览", sub: "查看销售、客流和同期变化" },
+  qa: { title: "经营助手", sub: "" },
+  diagnosis: { title: "异常诊断", sub: "查看哪些门店下滑，排查客流和客单价变化" },
+  schedule: { title: "排班备货", sub: "按时段查看需要多少人、食材要补多少" },
   review: { title: "经营复盘", sub: "一键生成集团 / 区域 / 门店日报与周报，行动建议可追踪" },
   knowledge: { title: "知识库", sub: "指标口径、诊断规则、巡店标准、营销规范与排班备货指引" },
 };
@@ -391,10 +420,27 @@ function renderScopeSelect() {
 }
 
 function updateRoleButtons() {
+  const manager = State.role === "manager";
+  const nav = $(".nav"), more = $("#more-work");
+  const item = name => nav.querySelector('[data-view="' + name + '"]');
+  const primary = manager ? "schedule" : "diagnosis";
+  const secondary = manager ? "diagnosis" : "schedule";
+  nav.insertBefore(item(primary), more);
+  more.insertBefore(item(secondary), item("knowledge"));
+  nav.insertBefore(item("review"), more);
+  item("overview").querySelector(".nav-text").textContent = manager ? "本店经营" : "区域经营";
+  item("diagnosis").querySelector(".nav-text").textContent = manager ? "查找异常" : "异常门店";
+  more.open = more.contains(item(State.view));
+  $$(".role-btn").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.role === State.role)));
+  if (State.view === "qa") $("#page-title").textContent = manager ? "店长助手" : "区域经营助手";
   $$(".role-btn").forEach((b) => b.classList.toggle("active", b.dataset.role === State.role));
 }
 
 function onScopeOrRoleChange(remount = true) {
+  State.qaThread = [];
+  State.qaDraft = "";
+  State.qaSessionId = "web-" + Math.random().toString(36).slice(2, 10);
+  $("#turns").replaceChildren();
   renderScopeSelect();
   if (State.view === "qa") {
     if (State.currentView && State.currentView.refreshScopeHint) State.currentView.refreshScopeHint();
@@ -403,7 +449,26 @@ function onScopeOrRoleChange(remount = true) {
   }
 }
 
+function setMenu(open) {
+  document.body.classList.toggle("menu-open", open);
+  $("#shade").hidden = !open;
+  $("#menu").setAttribute("aria-expanded", String(open));
+  $(".main").inert = open;
+  if (open) $(".close-menu").focus();
+}
 function bindShell() {
+  $("#menu").onclick = () => setMenu(true);
+  $("#shade").onclick = $(".close-menu").onclick = () => setMenu(false);
+  document.addEventListener("keydown", e => {
+    if (e.key === "Escape" && document.body.classList.contains("menu-open")) setMenu(false);
+  });
+  window.matchMedia("(max-width: 900px)").addEventListener("change", () => setMenu(false));
+  $("#new-chat").onclick = () => {
+    if (!State.meta || State.qaBusy) return;
+    setMenu(false);
+    if (State.view !== "qa") switchView("qa");
+    queueMicrotask(() => { $("#qa-reset")?.click(); $("#qa-input")?.focus(); });
+  };
   $$(".nav-item").forEach((btn) => btn.addEventListener("click", () => switchView(btn.dataset.view)));
   $$(".role-btn").forEach((btn) => btn.addEventListener("click", () => {
     const role = btn.dataset.role;
@@ -422,34 +487,43 @@ function bindShell() {
   document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !backdrop.hidden) closeModal(); });
 }
 
-function mountCurrentView() {
+let mountNumber = 0;
+function mountCurrentView(task = null) {
+  const number = ++mountNumber;
+  const active = () => number === mountNumber;
   const root = $("#view-root");
   disposeCharts();
   State.currentView = null;
   $$(".nav-item").forEach((b) => b.classList.toggle("active", b.dataset.view === State.view));
+  document.body.classList.toggle("is-chat", State.view === "qa");
+  $("#recent").hidden = true;
   const meta = VIEWS_META[State.view];
   $("#page-title").textContent = meta.title;
+  updateRoleButtons();
+  if (State.view === "sync") $("#maintenance").open = true;
   $("#page-sub").textContent = meta.sub;
   document.title = `${meta.title} · 门店经营智能体`;
   const view = Views[State.view];
   if (!view) { root.innerHTML = `<div class="empty-state">未知视图</div>`; return; }
   root.innerHTML = `<div class="view">${loadingHtml("正在加载" + meta.title + "…")}</div>`;
   Promise.resolve()
-    .then(() => view.mount(root))
-    .then((instance) => { State.currentView = instance || null; })
+    .then(() => active() && view.mount(root, task, active))
+    .then((instance) => { if (active()) State.currentView = instance || null; })
     .catch((err) => {
+      if (!active()) return;
       console.error(err);
       const node = $("#view-root .view") || root;
-      errorState(node, err, () => mountCurrentView());
+      errorState(node, err, () => mountCurrentView(task));
     });
 }
 
-function switchView(name) {
+function switchView(name, task = null) {
+  setMenu(false);
   if (limitedAccount && name === "sync") name = "overview";
   if (!VIEWS_META[name]) return;
   State.view = name;
   try { history.replaceState(null, "", "#" + name); } catch (e) { /* ignore */ }
-  mountCurrentView();
+  mountCurrentView(task);
   window.scrollTo({ top: 0, behavior: "instant" in window ? "instant" : "auto" });
 }
 
@@ -494,7 +568,7 @@ async function initApp() {
   window.addEventListener("resize", debounce(() => {
     State.charts.forEach((c) => { try { c.resize(); } catch (e) { /* ignore */ } });
   }, 160));
-  const hash = (location.hash || "#overview").slice(1);
+  const hash = (location.hash || "#qa").slice(1);
   switchView(VIEWS_META[hash] ? hash : "overview");
 }
 

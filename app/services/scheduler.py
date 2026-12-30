@@ -273,11 +273,15 @@ def sync_tick():
     from .sync import SyncRequest, run_sync
     now = datetime.now()
     minute = now.hour * 60 + now.minute
-    if minute == 30:
+    from .sync_plan import plans
+    with SessionLocal() as db:
+        plan = plans(db)
+    active = [key for key, cfg in plan.items() if cfg["active"]]
+    if minute == 30 and active:
         yesterday = now.date() - timedelta(days=1)
-        run_sync(SyncRequest(sync_type="manual",start_date=yesterday,end_date=yesterday))
-    pos = minute % settings.pos_minutes == 0
-    inv = minute % settings.inventory_minutes == 0
+        run_sync(SyncRequest(source="all" if len(active)==2 else active[0],sync_type="manual",start_date=yesterday,end_date=yesterday))
+    pos = "pos" in active and minute % plan["pos"]["minutes"] == 0
+    inv = "inventory" in active and minute % plan["inventory"]["minutes"] == 0
     if pos or inv:
         run_sync(SyncRequest(source="all" if pos and inv else "pos" if pos else "inventory"))
     if minute % settings.diagnosis_minutes == 0:

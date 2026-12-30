@@ -1,6 +1,6 @@
 from datetime import date, datetime
 from typing import Literal
-from pydantic import BaseModel, ConfigDict, Field, NonNegativeInt, NonNegativeFloat, model_validator
+from pydantic import BaseModel, ConfigDict, Field, NonNegativeInt, NonNegativeFloat, model_validator, field_validator
 
 from ..defaults import INGREDIENTS
 
@@ -8,12 +8,21 @@ CATALOG = {i["ingredient"]: i for i in INGREDIENTS}
 
 
 class SyncRequest(BaseModel):
+    """只在补同步时接受日期和筛选范围，避免拼错参数后意外扩大拉取范围。"""
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     source: Literal["pos", "inventory", "all"] = "all"
     sync_type: Literal["full", "incremental", "manual"] = "incremental"
-    start_date: date | None = None
-    end_date: date | None = None
+    start_date: date | None = Field(None, description="补同步开始营业日 YYYY-MM-DD，含当天")
+    end_date: date | None = Field(None, description="补同步结束营业日，最多连续 366 天，不晚于今天")
     region: str = Field("", max_length=20)
     store_id: str = Field("", max_length=16)
+
+    @field_validator("region", "store_id", mode="before")
+    @classmethod
+    def reject_whitespace(cls, value):
+        if isinstance(value, str) and value and not value.strip():
+            raise ValueError("筛选值不能只包含空格")
+        return value
 
     @model_validator(mode="after")
     def check(self):
