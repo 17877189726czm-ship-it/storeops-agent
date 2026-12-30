@@ -71,6 +71,8 @@ class Sales(Batch):
 
     @model_validator(mode="after")
     def reconcile(self):
+        if any(h.cents and not h.orders for h in self.hours):
+            raise ValueError("分时有实收金额但没有订单")
         if len({h.hour for h in self.hours}) != len(self.hours) or sum(h.orders for h in self.hours) != len(self.order_cents):
             raise ValueError("订单数量或小时重复")
         if self.gross-self.discount-self.refund != sum(self.order_cents) or sum(h.cents for h in self.hours) != sum(self.order_cents):

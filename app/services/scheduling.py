@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import math
+from statistics import median
 import re
 from datetime import date, datetime, timedelta
 
@@ -11,7 +12,7 @@ from sqlalchemy.orm import Session
 
 from ..cache import cache
 from ..models import DailyMetric, InventoryItem, ScheduleAdvice, Store
-from ..sync_models import Hourly
+from ..sync_models import Hourly, Movement
 from . import wecom
 from .llm import LLMGateway, llm_gateway
 from .metrics import (
@@ -127,25 +128,31 @@ def compute_advice(
     )
     if not rows:
         raise ValueError(f"门店 {store.id} 缺少历史经营数据，无法生成排班建议")
+    if store.status in ("停业","暂停营业","已停业","闭店","休业"):
+        raise ValueError("门店处于停业状态，请先确认营业日期。")
+    if rows[-1].biz_date != latest or not any(r.traffic or r.orders for r in rows):
+        raise ValueError("最近完整营业日缺少销售记录或历史客流与订单全为零，请先核对 POS 数据。")
 
     # 1) 同星期客流基准（取最近 4 个同星期几）
     same_weekday = [r for r in rows if r.biz_date.weekday() == target_date.weekday()][-4:]
     basis = same_weekday or rows[-7:]
-    base_traffic = _mean([float(r.traffic) for r in basis])
+    # 对齐普通营业日，避免历史节假日被重复放大。中位数降低单日异常的影响。
+    base_traffic = median(r.traffic / get_holiday_factor(r.biz_date)[0] for r in basis)
     total_orders = sum(r.orders for r in rows) or 1
     total_traffic = sum(r.traffic for r in rows) or 1
     total_revenue = sum(r.revenue for r in rows)
     avg_conversion = total_orders / total_traffic
     avg_ticket = total_revenue / total_orders
 
-    # 2) 近 7 日趋势系数（相对前 7 日，限幅 0.85–1.15，避免异常日放大波动）
+    # 2) 近 7 日趋势系数（相对前 7 日，限幅后按 20% 加权，避免异常日放大波动）
     recent = rows[-7:]
     prev = rows[-14:-7] if len(rows) >= 14 else []
     trend_factor = 1.0
     if prev:
         recent_avg = _mean([float(r.orders) for r in recent])
         prev_avg = _mean([float(r.orders) for r in prev]) or 1.0
-        trend_factor = min(1.15, max(0.85, recent_avg / prev_avg))
+        # 单周变化只作为弱信号，限制偶发大单和停业日对预测的影响。
+        trend_factor = 1 + 0.2 * (min(1.15, max(0.85, recent_avg / prev_avg)) - 1)
 
     # 3) 节假日系数
     holiday_factor, holiday_name = get_holiday_factor(target_date)
@@ -249,11 +256,21 @@ def compute_advice(
     inventory = list(
         db.scalars(select(InventoryItem).where(InventoryItem.store_id == store.id).order_by(InventoryItem.id)).all()
     )
+    if not inventory:
+        raise ValueError("缺少库存快照，请先同步库存后再生成备货建议。")
+    if any(item.updated_date is None or item.updated_date < latest for item in inventory):
+        raise ValueError("库存快照早于最近完整营业日，请先同步库存后再生成排班备货建议。")
+    # 同星期四次完整出库与报损的上界，避免低估易耗品。仅使用预测日前的记录。
+    reserve = dict(db.execute(select(Movement.ingredient,func.max(Movement.outbound + Movement.waste))
+        .where(Movement.store_id == store.id, Movement.biz_date.in_([r.biz_date for r in same_weekday]))
+        .group_by(Movement.ingredient).having(func.count()==4)).all())
     purchase: list[dict] = []
     for item in inventory:
         forecast_usage = round(forecast_orders * item.usage_per_order, 3)
         stock_days = round(item.stock_qty / forecast_usage, 2) if forecast_usage > 0 else 0.0
         target_stock = forecast_usage * item.target_coverage_days
+        safety = min(reserve.get(item.ingredient,0), forecast_usage * item.shelf_life_days)
+        target_stock = max(target_stock,safety)
         deficit = target_stock - item.stock_qty
         step = 10.0 if item.unit == "个" else 0.5
         suggested_purchase = 0.0
@@ -269,6 +286,9 @@ def compute_advice(
             level, label = "中", "积压/损耗风险"
             suggested_purchase = 0.0
             detail = f"可用 {stock_days:.1f} 天，已超过保质期 {item.shelf_life_days} 天，建议停止订货并优先消化"
+        elif item.stock_qty < safety and safety > forecast_usage * item.target_coverage_days:
+            level, label = "低", "建议补货"
+            detail = f"历史同星期出库与报损较高，建议补货 {suggested_purchase:g}{item.unit}"
         elif item.stock_qty < target_stock:
             level, label = "低", "建议补货"
             detail = f"可用 {stock_days:.1f} 天，低于目标覆盖 {item.target_coverage_days:g} 天，建议补货 {suggested_purchase:g}{item.unit}"

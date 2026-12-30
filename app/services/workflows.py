@@ -282,7 +282,7 @@ def run(db, payload, *, local_only=True, standard=False):
     elif choice in ("value", "change"):
         expected = Plan(tasks=["rank"], rank_by=choice, sort=history["sort"] if pending == "week" else "asc")
     elif (not explicit["metrics"] and not follow and not choice and
-          re.search(r"(?:哪家|哪个|哪些)(?:门?店)?.{0,5}(?:最差|最好|表现|不太行|关注|较差)", q)):
+          re.search(r"(?:哪家|哪个|哪些|谁)(?:门?店)?.{0,5}(?:最差|最好|表现|不太行|关注|较差|垫底|情况严重|差得多|出了问题|有点差)", q)):
         sections.append("想按哪个指标比较门店？可选营业额、客流或订单量，也可以查看降幅。")
         expected = Plan(tasks=["clarify"])
     elif not sections and dialogue.LOW.search(q) and not parsed["condition"] and not explicit_store:

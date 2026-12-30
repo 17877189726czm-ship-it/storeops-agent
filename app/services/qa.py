@@ -293,7 +293,9 @@ def _build_entities(
             st = store_map.get(sid)
             if st is None:
                 continue
-            _acc_add_snapshot(ent_for(st)["base"], snap)
+            entity = ent_for(st)
+            entity["baseline_days"] = min(entity.get("baseline_days", 4), snap["sample_days"])
+            _acc_add_snapshot(entity["base"], snap)
     else:
         # 多日：目标期与紧邻等长上一周期分别聚合（table_count 按天数累加，翻台率口径与单日一致）
         for row in _fetch_period_rows(db, start, end, store_ids):
@@ -389,6 +391,17 @@ def _rank_candidates(db, stores, day, parsed):
     return [s for s in stores if s.id in selected]
 
 
+def _rank_quality(stores, entities, change):
+    if len(entities) != len(stores):
+        return "部分门店当日数据缺失，请补同步后再比较。"
+    if any(s.status in ("停业", "暂停营业", "已停业", "闭店", "休业") for s in stores):
+        return "范围内有停业门店，请先确认可比门店范围。"
+    if change and any(e.get("baseline_days", 0) < 4 for e in entities):
+        return "部分门店缺少前 4 个同星期营业日记录，暂不计算降幅排名。"
+    if all(e["target"]["revenue"] == e["target"]["orders"] == e["target"]["traffic"] == 0 for e in entities):
+        return "所有门店销售与客流均为零，请先核实营业状态和数据同步。"
+
+
 def _exec_rank(db: Session, stores: list[Store], parsed: dict, data_end: date) -> dict:
     start = date.fromisoformat(parsed["date_range"]["start"])
     end = date.fromisoformat(parsed["date_range"]["end"])
@@ -403,7 +416,19 @@ def _exec_rank(db: Session, stores: list[Store], parsed: dict, data_end: date) -
     entities = _build_entities(db, candidates, start, end, "store")
     if candidates is not stores and (len(entities) != len(candidates) or not any(e["baseline"] for e in entities)):
         entities = _build_entities(db, stores, start, end, "store")
-    if start != end and parsed.get("rank_by") == "change":
+    if start == end:
+        change = parsed.get("rank_by")=="change" or (parsed.get("condition") or {}).get("metric","").endswith("_chg")
+        if candidates is not stores:
+            # TOP-K 之外的门店同样要验证是否有当日记录。
+            coverage = db.scalar(select(func.count()).select_from(DailyMetric).where(
+                DailyMetric.biz_date==start, DailyMetric.store_id.in_([s.id for s in stores])))
+            if coverage != len(stores) or any(s.status != "营业中" for s in stores) or not any(
+                    e["target"]["traffic"] or e["target"]["orders"] or e["target"]["revenue"] for e in entities):
+                entities = _build_entities(db, stores, start, end, "store")
+                candidates = stores
+        if reason := _rank_quality(candidates, entities, change):
+            return {"hit":False,"answer_md":reason}
+    if start != end and (parsed.get("rank_by")=="change" or (parsed.get("condition") or {}).get("metric","").endswith("_chg")):
         days = (end - start).days + 1
         if len(entities) != len(stores) or any(
                 e["agg"]["n"] != days or e["base"]["n"] != days for e in entities):
@@ -776,11 +801,21 @@ def _exec_summary(db: Session, stores: list[Store], parsed: dict, data_end: date
         target_snap = _acc_snapshot(target_acc)
         base_snap = _acc_snapshot(base_acc)
 
+    if target_snap and target_acc["n"] != len(stores) * ((end-start).days+1):
+        return {"hit":False,"answer_md":"所选范围的门店营业日数据不完整，请先补同步后再汇总。"}
+    incomplete = single_day and (len(baseline_map)!=len(stores) or any(
+        snap["sample_days"] < 4 for snap in baseline_map.values()))
+    if not single_day and base_acc["n"] != target_acc["n"]:
+        incomplete = True
+    if incomplete:
+        base_snap = None
     if target_snap is None:
         return {"answer_md": f"{time_label}「{_filter_desc(parsed['filters'], len(stores))}」没有找到经营数据。", "chart": None, "table": None, "citations": [], "suggestions": _default_suggestions(parsed, data_end), "hit": False, "footnotes": _footnotes(data_end), "facts": {}}
 
     chg = compute_changes(target_snap, base_snap) if base_snap else {}
     baseline_label = "同星期基线" if single_day else "上一周期"
+    if incomplete:
+        baseline_label = "历史不足四周，暂不比较" if single_day else "上期数据不全，暂不比较"
 
     ticket = f"¥{target_snap['avg_ticket']:.1f}" if target_snap["orders"] else "无法计算（无订单）"
     if not target_snap["orders"] or (base_snap and not base_snap["orders"]):
@@ -944,6 +979,8 @@ def _ranked_diagnosis(db: Session, stores: list[Store], parsed: dict, data_end: 
     day = date.fromisoformat(dr["end"])
     entities = _build_entities(db, stores, day, day, "store")
     by_change = parsed["rank_by"] == "change"
+    if reason := _rank_quality(stores, entities, by_change):
+        return {"hit":False, "answer_md":reason}
     if by_change:
         entities = [e for e in entities if (e["metrics"].get("revenue_chg") or 0) < 0]
     ranked, _ = _rank_rows_by_metric(entities, parsed)
@@ -974,6 +1011,12 @@ def _exec_diagnose(db: Session, stores: list[Store], parsed: dict, data_end: dat
         target, baseline, changes, matched = result["target"], result["baseline"], result["changes"], result["matched"]
         if target is None:
             return {"answer_md": f"**{store.name}** 在 {d.isoformat()} 没有经营数据，无法诊断。", "chart": None, "table": None, "citations": [], "suggestions": _default_suggestions(parsed, data_end), "hit": False, "footnotes": _footnotes(data_end), "facts": {}}
+        if store.status in ("停业","暂停营业","已停业","闭店","休业"):
+            return {"hit":False,"answer_md":"门店处于停业状态，请先确认营业记录。"}
+        if not any(target[k] for k in ("orders","traffic","revenue")):
+            return {"hit":False,"answer_md":"当日交易和客流均为零，请先核对营业状态及数据同步。"}
+        if not baseline or baseline.get("sample_days", 0) < 4:
+            return {"hit":False,"answer_md":"历史不足四个同星期营业日，暂不进行异常归因。"}
         columns, rows = _diff_columns_and_rows(target, baseline, changes)
         chart = _change_chart(f"{store.name}·{d.month}月{d.day}日关键指标较同星期基线", changes)
         lines = [f"**{store.name}**（{store.region}·{store.city}·{store.store_format}）**{_date_phrase(d, d, data_end)}（{d.isoformat()}）** 经营异动诊断：", ""]
@@ -1099,6 +1142,8 @@ def _exec_stock(db: Session, stores: list[Store], query: str, parsed: dict, expl
     cols = [dict(key=k,label=v) for k,v in zip(("store","item","stock","days","risk","day"),
             ("门店","食材","当前库存","可用天数","风险","快照日期"))]
     lines = [f"共 {len(rows)} 条库存记录，按库存可用天数排序，表格最多显示 50 条。"]
+    if any(r["day"] < str(date.today()-timedelta(days=1)) for r in rows):
+        lines.insert(0,"部分库存快照早于昨日，请核对快照日期并同步后再决定采购。")
     lines.extend(f"- {r['store']} · {r['item']}　{r['stock']}（{r['risk']}）" for r in rows[:5])
     return {"answer_md":"\n".join(lines),"hit":True,"table":{"columns":cols,"rows":rows[:50]},
             "footnotes":["库存可用天数按日均消耗估算，少于 0.8 天提示缺货，超过保质期提示积压。"]}
@@ -1200,6 +1245,7 @@ _INTERPRET_STORE = re.compile(
 )
 
 
+_STORE_DATE_FOLLOWUP = re.compile(r"(?:那|换成|改看|改查)(?:昨天|昨日|前天)(?:的|呢)?[？?。]?")
 _DIRECT_STORE_QUERY = re.compile(
     r"(?:请|帮我|请帮我)?(?:查询|查一下|看看|查)?(?:本店|我店|咱店)?"
     r"(?:昨天|昨日|昨儿|前天|今天|今日)?(?:本店|我店|咱店)?的?"
@@ -1305,7 +1351,12 @@ def ask_steps(
         r"经营|生意|业绩|门店|本店|哪家店|哪些店|店型|商场店|街边店|下滑|降幅|异常|诊断|排班|备货|库存|"
         r"采购|食材|排几个人|人手|用工|巡店|营销|优惠|折扣|促销|会员|食品|卫生|复盘|损耗|订货|进货|缺人|高峰", query
     )
-    followup = last_parsed and (explicit["filters"] or re.fullmatch(
+    date_only = (last_parsed and scope["type"]=="store" and state.get("latest")==str(data_end)
+                 and last_parsed.get("intent")=="metric_query" and not last_parsed.get("condition")
+                 and len(last_parsed.get("metrics",[]))==1 and explicit["time"]
+                 and (last_parsed.get("filters") or {}).get("store_ids")==[scope["value"]]
+                 and _STORE_DATE_FOLLOWUP.fullmatch(query.strip()))
+    followup = last_parsed and (explicit["filters"] or date_only or re.fullmatch(
         r"(那|再看|只看)?(今天|昨天|前天|上周|本周|上月|本月|近\d+天|为什么|原因|为何|怎么回事|全国)(呢|的呢)?[？?]?", query
     ))
     if not problem and not business and "缺货" not in query and (not followup or re.search(r"天气|气温|股票|彩票", query)):
@@ -1324,6 +1375,9 @@ def ask_steps(
     direct = bool(scope.get("type") == "store" and explicit["metrics"]
                   and rule_parsed["intent"] == "metric_query" and not rule_parsed["condition"]
                   and _DIRECT_STORE_QUERY.fullmatch("".join(query.split())))
+    if not problem and date_only:
+        direct = True
+        rule_parsed["metrics"] = list(last_parsed["metrics"])
     brief = bool(scope.get("type") == "store" and explicit["metrics"] and explicit["time"]
                  and rule_parsed["intent"] == "metric_query" and not rule_parsed["condition"]
                  and _INTERPRET_STORE.fullmatch("".join(query.split())))

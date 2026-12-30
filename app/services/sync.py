@@ -54,6 +54,7 @@ def apply_page(db, task, page, shops, snapshot):
         return
     source = task.source
     data = {}
+    conflicts = set()
     for raw in page:
         task.total_count += 1
         try:
@@ -61,8 +62,16 @@ def apply_page(db, task, page, shops, snapshot):
             key = (row.biz_date,row.store_id)
             if row.store_id not in shops or not task.start_date <= row.biz_date <= task.end_date:
                 raise ValueError("门店或日期不在同步范围内")
-            if row.updated_at.tzinfo or row.updated_at > snapshot or row.updated_at.date() != row.biz_date:
+            # 跨日冲正只允许显式 POS 补同步。
+            correction = source=="pos" and task.sync_type=="manual" and row.updated_at.date()>row.biz_date
+            if row.updated_at.tzinfo or row.updated_at > snapshot or (row.updated_at.date()!=row.biz_date and not correction):
                 raise ValueError("无效源版本")
+            if key in conflicts:
+                continue
+            if key in data and data[key].updated_at == row.updated_at and data[key] != row:
+                conflicts.add(key)
+                del data[key]
+                raise ValueError("同页存在相同版本的冲突快照，请核实上游后重试")
             if key not in data or data[key].updated_at < row.updated_at:
                 data[key] = row
         except ValueError as exc:
@@ -165,6 +174,8 @@ def run_source(db, request, source):
             params["since"] = cp.stamp.isoformat()
         resource = "sales/daily" if source == "pos" else "inventory"
         for page in client.pages(resource,**params):
+            if cp and client.snapshot < cp.stamp:
+                raise ValueError("上游快照早于上次同步时间")
             apply_page(db,task,page,shops,client.snapshot)
             db.commit()
         if not inc and not task.total_count:

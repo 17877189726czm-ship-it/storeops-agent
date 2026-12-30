@@ -137,6 +137,9 @@ def evaluate_store(
 
     target = _snapshot_from_row(target_row, store.table_count)
     baseline = baseline_map.get(store.id)
+    if (baseline and baseline.get("sample_days", 4) < 4) or not any(
+            target[key] for key in ("orders", "traffic", "revenue")) or store.status in ("停业","暂停营业","已停业","闭店","休业"):
+        baseline = None
     changes = compute_changes(target, baseline) if baseline else {}
     matched = _match_rules(rules, target, changes) if baseline else []
     return {

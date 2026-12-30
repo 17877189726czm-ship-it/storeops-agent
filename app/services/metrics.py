@@ -281,6 +281,7 @@ def get_baseline_same_weekday(
         )
         # 跨日均值可能含不足一分的部分，保留到汇总、变化率计算之后再格式化。
         result[store_id]["revenue"] = slot["revenue"] / n
+        result[store_id]["sample_days"] = n
     return result, used_dates
 
 
