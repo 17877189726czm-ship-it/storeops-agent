@@ -47,7 +47,7 @@ def main():
         port=subprocess.check_output(["docker","port",cid,"6379/tcp"],text=True).strip().split(":")[-1]
         env=dict(os.environ,STOREOPS_P0_LIVE="yes",STOREOPS_P0_FILE=str(env_file),PYTEST_DISABLE_PLUGIN_AUTOLOAD="1",
                  STOREOPS_P0_REDIS=f"redis://127.0.0.1:{int(port)}/0",PYTHONUTF8="1")
-        result=subprocess.run([sys.executable,"-m","pytest","-qs","--tb=line","tests/p0_models.py"],cwd=ROOT,env=env)
+        result=subprocess.run([sys.executable,"-m","pytest","-p","no:cacheprovider","-qs","--tb=line","tests/p0_models.py"],cwd=ROOT,env=env)
         if result.returncode:
             raise SystemExit(result.returncode)
         rows=json.loads((ROOT/"eval/reports/p0-live.json").read_text("utf8"))
@@ -58,7 +58,7 @@ def main():
         dest.write_text(table+"\n",encoding="utf8")
         print(dest)
     finally:
-        subprocess.run(["docker","stop","--time","3",cid],check=True)
+        subprocess.run(["docker","stop","--timeout","3",cid],check=True)
 
 
 if __name__=="__main__":
