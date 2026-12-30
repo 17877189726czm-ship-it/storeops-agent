@@ -782,6 +782,10 @@ def _exec_summary(db: Session, stores: list[Store], parsed: dict, data_end: date
     chg = compute_changes(target_snap, base_snap) if base_snap else {}
     baseline_label = "同星期基线" if single_day else "上一周期"
 
+    ticket = f"¥{target_snap['avg_ticket']:.1f}" if target_snap["orders"] else "无法计算（无订单）"
+    if not target_snap["orders"] or (base_snap and not base_snap["orders"]):
+        chg["ticket_chg"] = None
+
     # 指标表
     columns = [{"key": "metric", "label": "指标"}, {"key": "value", "label": "本期"}, {"key": "baseline", "label": baseline_label}, {"key": "change", "label": "变化"}]
     rows_table = []
@@ -790,8 +794,8 @@ def _exec_summary(db: Session, stores: list[Store], parsed: dict, data_end: date
         raw_chg = chg.get(chg_key)
         rows_table.append({
             "metric": _metric_label(m),
-            "value": _fmt_metric(m, target_snap.get(m), exact=True),
-            "baseline": _fmt_metric(m, base_snap.get(m), exact=True) if base_snap else "—",
+            "value": "—" if m == "avg_ticket" and not target_snap["orders"] else _fmt_metric(m, target_snap.get(m), exact=True),
+            "baseline": _fmt_metric(m, base_snap.get(m), exact=True) if base_snap and (m != "avg_ticket" or base_snap["orders"]) else "—",
             "change": fmt_pp(raw_chg) if m == "waste_rate" else fmt_pct(raw_chg),
         })
 
@@ -807,6 +811,8 @@ def _exec_summary(db: Session, stores: list[Store], parsed: dict, data_end: date
             ("损耗率(pp)", chg.get("waste_rate_diff")),
         ]
         if base_snap and any(v is not None for _, v in change_items):
+            if not target_snap["orders"] or (base_snap and not base_snap["orders"]):
+                change_items = [(name, val) for name, val in change_items if name != "客单价"]
             names = [n for n, _ in change_items]
             values = [v or 0 for _, v in change_items]
             colors = charts.change_colors(values)
@@ -842,7 +848,7 @@ def _exec_summary(db: Session, stores: list[Store], parsed: dict, data_end: date
         lines.append(f"**{st.name}**（{st.region}·{st.city}·{st.store_format}，店长 {st.manager_name}）**{time_label}** 经营概况（对比{baseline_label}）：")
         lines.append("")
         lines.append(f"- 营业额 **{fmt_money_exact(target_snap['revenue'])}**（{fmt_pct(chg.get('revenue_chg'))}），订单 **{fmt_int(target_snap['orders'])}** 单（{fmt_pct(chg.get('orders_chg'))}），客流 **{fmt_int(target_snap['traffic'])}** 人（{fmt_pct(chg.get('traffic_chg'))}）。")
-        lines.append(f"- 客单价 **¥{target_snap['avg_ticket']:.1f}**（{fmt_pct(chg.get('ticket_chg'))}），翻台率 **{target_snap['table_turnover']:.2f}**（{fmt_pct(chg.get('turnover_chg'))}），成交转化率 **{target_snap['conversion_rate']:.1f}%**（{fmt_pct(chg.get('conversion_chg'))}），损耗率 **{target_snap['waste_rate']:.1f}%**（{fmt_pp(chg.get('waste_rate_diff'))}）。")
+        lines.append(f"- 客单价 **{ticket}**（{fmt_pct(chg.get('ticket_chg'))}），翻台率 **{target_snap['table_turnover']:.2f}**（{fmt_pct(chg.get('turnover_chg'))}），成交转化率 **{target_snap['conversion_rate']:.1f}%**（{fmt_pct(chg.get('conversion_chg'))}），损耗率 **{target_snap['waste_rate']:.1f}%**（{fmt_pp(chg.get('waste_rate_diff'))}）。")
         # 结合诊断规则解释
         if single_day:
             result = diag_service.evaluate_store(db, st, start, baseline_map={st.id: base_snap} if base_snap else {})
@@ -864,7 +870,7 @@ def _exec_summary(db: Session, stores: list[Store], parsed: dict, data_end: date
         lines.append(f"**{time_label}**「{title_store}」共 {len(stores)} 家门店经营概况（对比{baseline_label}）：")
         lines.append("")
         lines.append(f"- 营业额 **{fmt_money_exact(target_snap['revenue'])}**（{fmt_pct(chg.get('revenue_chg'))}），订单 **{fmt_int(target_snap['orders'])}** 单（{fmt_pct(chg.get('orders_chg'))}），客流 **{fmt_int(target_snap['traffic'])}** 人（{fmt_pct(chg.get('traffic_chg'))}）。")
-        lines.append(f"- 客单价 **¥{target_snap['avg_ticket']:.1f}**（{fmt_pct(chg.get('ticket_chg'))}），翻台率 **{target_snap['table_turnover']:.2f}**（{fmt_pct(chg.get('turnover_chg'))}），损耗率 **{target_snap['waste_rate']:.1f}%**（{fmt_pp(chg.get('waste_rate_diff'))}）。")
+        lines.append(f"- 客单价 **{ticket}**（{fmt_pct(chg.get('ticket_chg'))}），翻台率 **{target_snap['table_turnover']:.2f}**（{fmt_pct(chg.get('turnover_chg'))}），损耗率 **{target_snap['waste_rate']:.1f}%**（{fmt_pp(chg.get('waste_rate_diff'))}）。")
         if single_day:
             records = list(db.scalars(select(DiagnosisRecord).where(DiagnosisRecord.biz_date == start, DiagnosisRecord.store_id.in_(store_ids))).all())
             if records:

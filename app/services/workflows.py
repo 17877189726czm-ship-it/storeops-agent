@@ -48,6 +48,11 @@ def rules(q,parsed):
         tasks.append("forecast")
     if re.search("日报|周报|复盘|经营报告",q):
         tasks.append("review")
+    # 独立分句明确索要指标时，保留问数步骤，避免被后续任务覆盖。
+    first, *rest = re.split(r"[，,；;。]|然后|再帮我", q)
+    if (rest and tasks and tasks[0] in ("inventory","review","diagnosis")
+            and qa_metric(first) and not re.search("原因|为什么|诊断|异常|复盘|库存|下降|趋势|对比|环比",first)):
+        tasks.insert(0, "query")
     if not tasks:
         if "环比" in q or ("上上周" in q and "上周" in q.replace("上上周","")):
             tasks.append("compare")
@@ -115,6 +120,14 @@ def _apply_history(db, q, parsed, explicit, history, scope, choice, sections):
             parsed[key] = deepcopy(history[key])
         parsed["condition"] = history.get("condition")
         explicit["limit"] = True
+    # 回到首店只读当前已校验会话，后续仍由 scoped 核验门店范围。
+    back = re.search(r"(?:最初|最开始|最早)(?:提到的)?那?家店|第一家提到的店", q)
+    if back and not explicit_store and not explicit["filters"] and scope["type"] != "store":
+        explicit_store = history.get("first_store")
+        if explicit_store:
+            parsed["filters"]["store_ids"] = [explicit_store]
+        else:
+            sections.append("请提供最初查询的门店名称或编号。")
     previous_top = history.get("top", [])
     ordinal = re.search(r"第([一二两三四五六七八九十0-9]+)(?:名|家)", q)
     if ordinal and not explicit_store and not explicit["filters"] and not re.search("排行|排名|最高|最低", q):
@@ -126,8 +139,8 @@ def _apply_history(db, q, parsed, explicit, history, scope, choice, sections):
             parsed["filters"]["store_ids"] = [explicit_store]
     action = dialogue.action_followup(q)
     follow = bool(history and (
-        ordinal or action or metric_followup(q)
-        or re.search("该店|这家|它的|刚才|上面|那家|继续|^为什么|^那|^再|^只看|^换成|^改成|^同一家|^上周呢|^明天.*(排班|备货)", q)
+        ordinal or back or action or metric_followup(q)
+        or re.search("该店|这家|它的|刚才|上面|那家|继续|^为什么|^那|^再|^只看|^换成|^换到|^改查|^改成|^改看|^本店|同一天|^同一家|^上周呢|^明天.*(排班|备货)", q)
     ))
     if (not explicit_store and not explicit["filters"] and scope["type"] != "store"
             and re.search("这家|该店|那家|同一家", q) and not history.get("store")):
@@ -169,7 +182,7 @@ def _task_params(db, task, query, active, day, target, schedule_date, multiple, 
             target_date = qa._schedule_target_date(db, query, active)
     return Params(
         query=query,
-        date=None if task == "inventory" and not explicit_time else day,
+        date=None if task == "inventory" and (not explicit_time or re.search("当前库存|最新库存", query)) else day,
         period="weekly" if "周报" in query or (day - start).days == 6 else "daily",
         target_date=target_date,
     )
@@ -197,7 +210,7 @@ def _plan_text(task, store_name, schedule_day, output):
 
 def run(db, payload, *, local_only=True, standard=False):
     original = payload.query.strip()
-    q = dialogue.DECLINE.sub("下降最多", original)
+    q = dialogue.DECLINE.sub("下降最多", original).replace("存货", "库存")
     if not q:
         raise ValueError("请输入问题")
     scope = payload.scope.model_dump()
@@ -235,6 +248,10 @@ def run(db, payload, *, local_only=True, standard=False):
         sections.append("请先指定一个排班日期。")
     if schedule_date:
         q = dialogue.FUTURE.sub("", q)
+    if re.search(r"平均单价", q) and not qa_metric(q):
+        sections.append("您想看每笔订单的客单价，还是单个商品的平均售价？目前支持查询客单价。")
+    if not history and re.fullmatch(r"(?:要|需要|应该)?准备多少[啊呢吗？?。]*", q.strip()):
+        sections.append("请说明要准备哪种食材，或想安排哪个时段的人手。")
     if reason := dialogue.unsupported_metric(q):
         sections.append(reason)
     if choice == "schedule":
@@ -264,6 +281,10 @@ def run(db, payload, *, local_only=True, standard=False):
         expected = Plan(tasks=["schedule"])
     elif choice in ("value", "change"):
         expected = Plan(tasks=["rank"], rank_by=choice, sort=history["sort"] if pending == "week" else "asc")
+    elif (not explicit["metrics"] and not follow and not choice and
+          re.search(r"(?:哪家|哪个|哪些)(?:门?店)?.{0,5}(?:最差|最好|表现|不太行|关注|较差)", q)):
+        sections.append("想按哪个指标比较门店？可选营业额、客流或订单量，也可以查看降幅。")
+        expected = Plan(tasks=["clarify"])
     elif not sections and dialogue.LOW.search(q) and not parsed["condition"] and not explicit_store:
         next_pending = "low"
         parsed["limit"] = 1
@@ -315,6 +336,8 @@ def run(db, payload, *, local_only=True, standard=False):
         parsed["date_range"] = dict(start=str(day), end=str(day), label=str(day))
     shops = scoped(db,scope,parsed)
     target = shops[0].id if len(shops)==1 else ""
+    if not target and re.search(r"本店|这家店|该店|同一家店", q) and not sections and "rank" not in expected.tasks:
+        sections.append("请指定一家门店，避免把区域合计当作单店数据。")
     rules_done = time.perf_counter()
     plan = expected
     ranked_ids = history.get("top", []) if follow and not explicit["filters"] else []
@@ -437,6 +460,7 @@ def run(db, payload, *, local_only=True, standard=False):
     if status=="success" or next_pending:
         state = dict(
             scope=scope, role=payload.role, local_only=local_only, latest=str(latest),
+            first_store=history.get("first_store") or (target if status=="success" else ""),
             pending=next_pending, target_date=parsed.get("target_date"),
             top=[] if next_pending else ranked_ids, store="" if next_pending else target,
             condition=parsed["condition"], filters=parsed["filters"],

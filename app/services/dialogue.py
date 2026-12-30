@@ -5,7 +5,8 @@ from datetime import date, timedelta
 from .nlu import metric_followup
 
 DECLINE = re.compile(r"跌得最多|跌的最多|跌最多|跌得最厉害|下跌最多|降得最多|降的最多|降最多")
-LOW = re.compile(r"(?:哪家|哪个|哪几家).*?(?:营业额|营收)(?:比较|偏|很)?低(?!于|过|到)")
+LOW = re.compile(r"(?:哪家|哪个|哪几家).*?(?:营业额|营收|销售额)(?:比较|偏|很)?低(?!于|过|到)"
+                 r"|(?:营业额|营收|销售额)(?:比较|偏|很)?低的(?:是)?哪(?:家|个)")
 NEIGHBOR = re.compile(r"隔壁(?:的)?(?:门)?店|别家店|其他门店|其它门店")
 PAST_SHIFT = re.compile(r"排了几|排了多少|实际出勤|实际排班|(?:昨天|昨日|上周|前天).{0,6}(?:排班记录|排班表)")
 SHIFT = re.compile(r"安排人员|人员安排|安排几个人|安排人手|排班|排.{0,8}的班|排个班|排几个人|备货")
@@ -69,6 +70,8 @@ def continuation(q, previous):
 def unsupported_metric(q):
     if re.search("利润|毛利|赚了多少|净赚", q):
         return "利润需要扣除成本和费用，当前数据不足，无法根据营业额推算利润。"
+    if re.search("房租|租金|工资总额|工资成本|薪资总额", q):
+        return "当前未接入租金或员工薪资明细，无法提供这类成本数据。"
     if "人均消费" in q:
         return "人均消费需要实际消费人数。当前只能查询按订单数计算的客单价。"
     return ""

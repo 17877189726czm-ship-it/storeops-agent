@@ -158,6 +158,16 @@ def _metric_before(text: str, pos: int, default: str, window: int = 14) -> str:
 def detect_metrics(text: str) -> list[str]:
     """按出现顺序返回文本中提到的指标（去重）。"""
     hits: list[tuple[int, str]] = []
+    # 先匹配整段口语，避免把“平均订单金额”当成订单量。
+    for key, pattern in (
+        ("avg_ticket", r"(?:每笔|每单|一单)(?:订单)?(?:消费|平均|均价|多少钱)|平均(?:一单|每单|订单金额)|客单加"),
+        ("revenue", r"营业颚|进账多少|(?:卖|收)了?(?:多少|几)(?:元|块|钱)"),
+        ("orders", r"(?:接|出|下|开)了?(?:几|多少)单|接单数|定单量|(?:昨天|昨日|一共)(?:几|多少)单"),
+        ("traffic", r"客留|到店人数|多少顾客|(?:进店|来了?|进来了?)(?:几|多少)(?:位|人|个)|多少人来店"),
+    ):
+        match = re.search(pattern, text)
+        if match:
+            hits.append((match.start(), key))
     for word, key in _METRIC_WORD_TO_KEY:
         idx = text.find(word)
         if idx != -1:
