@@ -83,3 +83,14 @@ def test_prev_period_is_adjacent_equal_length():
     prev_start, prev_end = get_prev_period(start, end)
     assert (prev_end - prev_start).days == (end - start).days
     assert prev_end == start - timedelta(days=1)
+
+
+def test_threshold_boundaries():
+    from app.services.metrics import matches_threshold
+
+    for op in ("<", "<=", ">", ">="):
+        assert matches_threshold(0, op, 0) == ("=" in op)
+        assert not matches_threshold(None, op, 0)
+    for value in (-1, 0, 1):
+        assert matches_threshold(value, "between", [-1, 1])
+    assert not matches_threshold(2, "between", [-1, 1])

@@ -13,9 +13,11 @@ import time
 
 if __package__:
     from . import monitor_phase19c as mon
+    from . import store_backup
     from .phase17c_data import check_ports
 else:
     import monitor_phase19c as mon
+    import store_backup
     from phase17c_data import check_ports
 
 ROOT = mon.ROOT
@@ -75,8 +77,10 @@ def free(ports, retries=0):
         raise LaunchError(str(exc)) from None
 
 
-def stop_current(folder, timeout=120):
+def stop_current(folder, timeout=120, *, expected=None):
     tag = active(folder)
+    if expected is not None and tag != expected:
+        raise LaunchError("实例已变化，取消重启。")
     if tag is None:
         print("没有受 20B 管理的实例。其他服务保持原状。")
         return
@@ -192,7 +196,35 @@ def tunnel(config, stop):
         proc.wait(timeout=10)
 
 
-def serve(server, stop, agent=None):
+def restart(mysqld):
+    tag = active(HOME)
+    if not tag:
+        raise LaunchError("没有运行中的受管实例，请使用原启动入口。")
+    mode = tag.split("-")[0]
+    if mode == "cloud":
+        cloud_config(mysqld)
+    else:
+        # Failure here must leave the currently running instance alone.
+        store_backup.create("local", source=HOME/"local.db")
+    stop_current(HOME, expected=tag)
+    launch(mode, mysqld)
+
+
+def scheduled_backup(server, done, db):
+    while not done.is_set():
+        if not server.started:
+            done.wait(1)
+            continue
+        try:
+            saved = store_backup.daily("local", source=db)
+            if saved:
+                print("本地备份及恢复校验通过", saved, flush=True)
+        except Exception as exc:
+            print("自动备份失败", type(exc).__name__, "一小时后重试", flush=True)
+        done.wait(3600)
+
+
+def serve(server, stop, agent=None, *, backup_db=None):
     if stop.exists():
         return
     done = threading.Event()
@@ -224,6 +256,10 @@ def serve(server, stop, agent=None):
             if watcher is not None:
                 watcher.join()
 
+    backup = None
+    if backup_db is not None:
+        backup = threading.Thread(target=scheduled_backup, args=(server, done, backup_db))
+        backup.start()
     thread = threading.Thread(target=control)
     thread.start()
     try:
@@ -231,6 +267,8 @@ def serve(server, stop, agent=None):
     finally:
         done.set()
         thread.join()
+        if backup:
+            backup.join()
     if errors:
         raise LaunchError(errors[0])
     if not server.started and not stop.exists():
@@ -276,7 +314,7 @@ def launch(mode, mysqld, check=False):
             os.environ.update(STOREOPS_SKIP_DOTENV="1", DIFY_CHATFLOW_KEY="", DIFY_CHATFLOW_GRANTS="{}")
             print("独立本地演示 http://127.0.0.1:8020/?mode=local#qa", flush=True)
             serve(uvicorn.Server(uvicorn.Config("app.main:app", host="127.0.0.1", port=8020,
-                                                access_log=False)), stop)
+                                                access_log=False)), stop, backup_db=HOME/"local.db")
         if check:
             print("静态预检通过，未启动业务服务。")
 
@@ -288,6 +326,9 @@ def status():
     if mode == "local":
         import httpx
         with httpx.Client(timeout=3, trust_env=False) as c:
+            ready = c.get("http://127.0.0.1:8020/readyz")
+            if ready.status_code != 204:
+                raise LaunchError(f"本地 8020 未就绪，HTTP {ready.status_code}")
             c.get("http://127.0.0.1:8020/api/meta").raise_for_status()
         print("本地 8020 正常")
         return 0
@@ -299,7 +340,7 @@ def status():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["start", "check", "stop", "status", "check-config"])
+    parser.add_argument("action", choices=["start", "check", "stop", "status", "restart", "check-config"])
     parser.add_argument("--cloud", action="store_true")
     parser.add_argument("--mysqld", type=Path, default=os.getenv("STOREOPS_MYSQLD", "D:/musql/bin/mysqld.exe"))
     args = parser.parse_args()
@@ -307,6 +348,8 @@ def main():
         if args.action == "check-config":
             cloud_config(args.mysqld.resolve())
             print("云端本机文件与账号配置检查通过。未启动服务或连接云端。")
+        elif args.action == "restart":
+            restart(args.mysqld.resolve())
         elif args.action == "stop":
             stop_current(HOME)
         elif args.action == "status":

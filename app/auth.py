@@ -1,11 +1,12 @@
 """可选账号认证。授权以路由模板和数据库内账号为准。"""
 import hashlib
+import json
 import secrets
 import threading
 import time
 from collections import deque
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field, SecretStr
 from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
@@ -17,7 +18,8 @@ from .schemas import Scope
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
 READ = {
-    "/api/meta", "/api/stores", "/api/stores/{store_id}", "/api/overview",
+    "/api/diagnosis/followups",
+    "/api/meta", "/api/stores", "/api/stores/{store_id}", "/api/overview", "/api/live",
     "/api/knowledge/docs", "/api/knowledge/docs/{doc_id}", "/api/knowledge/search",
     "/api/diagnosis/summary", "/api/diagnosis/records", "/api/diagnosis/records/export",
     "/api/diagnosis/rules", "/api/schedule/options", "/api/schedule/advices",
@@ -30,6 +32,7 @@ READ = {
     "/api/workflows/chatflow/notices",
 }
 WRITE = {
+    "/api/diagnosis/followups",
     "/api/qa/ask", "/api/qa/sessions/{session_id}/reset", "/api/qa/logs/{log_id}/feedback",
     "/api/qa/export", "/api/workflows/run", "/api/diagnosis/run", "/api/schedule/advice",
     "/api/review/generate", "/api/auth/logout", "/api/workflows/chatflow",
@@ -86,11 +89,28 @@ def disable(db, user):
     db.commit()
 
 
-def guard(request: Request, response: Response, db: Session = Depends(get_db)):
+class PrivateResponseMiddleware:
+    """覆盖普通 JSON、附件、流式结果以及鉴权失败响应。"""
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or not settings.auth_enabled or not scope["path"].startswith("/api/"):
+            return await self.app(scope, receive, send)
+
+        async def private_send(message):
+            if message["type"] == "http.response.start":
+                from starlette.datastructures import MutableHeaders
+                MutableHeaders(scope=message)["Cache-Control"] = "no-store"
+            await send(message)
+
+        await self.app(scope, receive, private_send)
+
+
+def guard(request: Request, db: Session = Depends(get_db)):
     path = request.scope["route"].path
     if not settings.auth_enabled or not path.startswith("/api/") or path.startswith("/api/tools/"):
         return
-    response.headers["Cache-Control"] = "no-store"
     if path in ("/api/auth/status", "/api/auth/login"):
         return
     scheme, _, token = request.headers.get("authorization", "").partition(" ")
@@ -107,7 +127,15 @@ def guard(request: Request, response: Response, db: Session = Depends(get_db)):
     if user.role not in ("manager", "ops") or not user.scope_value.strip():
         raise HTTPException(403, "账号范围无效")
     allowed = {"GET": READ, "POST": WRITE, "PATCH": {"/api/diagnosis/records/{record_id}"}}
-    if path not in allowed.get(request.method, set()):
+    # 知识库维护接口逐篇校验账号范围和文档归属。
+    catalog = {
+        "GET": {"manage", "trash", "docs/{doc_id}/history"},
+        "POST": {"docs", "import", "preview", "trash/{doc_id}/restore", "docs/{doc_id}/rollback/{number}"},
+        "PUT": {"docs/{doc_id}"}, "DELETE": {"docs/{doc_id}"},
+    }
+    if path not in allowed.get(request.method, set()) and not (
+        path.startswith("/api/knowledge/") and path.removeprefix("/api/knowledge/") in catalog.get(request.method, set())
+    ):
         raise HTTPException(403, "仅管理员可操作")
     db.info["scope"] = Scope(type="store" if user.role == "manager" else "region", value=user.scope_value)
 
@@ -129,11 +157,35 @@ def restrict(db, region=None, store_id=None):
     return scope.value, store_id
 
 
+def log_metadata(db, parsed):
+    scope = db.info.get("scope")
+    if scope:
+        return dict(parsed, scope_type=scope.type, scope_value=scope.value)
+    return parsed
+
+
+def owns_log(db, log):
+    account = db.info["account"]
+    if not log or not log.session_id.startswith(account.id + "."):
+        return False
+    scope = db.info.get("scope")
+    if not scope:
+        return account.role == "admin"
+    try:
+        metadata = json.loads(log.parsed_json)
+    except (TypeError, ValueError):
+        return False
+    return (log.role == account.role and isinstance(metadata, dict)
+            and metadata.get("scope_type") == scope.type and metadata.get("scope_value") == scope.value)
+
+
 def session_key(db, sid):
     user = db.info.get("account")
     if not user:
         return sid
-    return user.id + "." + hashlib.sha256(sid.encode()).hexdigest()[:23]
+    # 保留问答日志的账号前缀，调店或切换角色时隔离旧会话。
+    binding = json.dumps([user.role, user.scope_value, sid], separators=(",", ":"))
+    return user.id + "." + hashlib.sha256(binding.encode()).hexdigest()[:23]
 
 
 def bind_question(db, payload):

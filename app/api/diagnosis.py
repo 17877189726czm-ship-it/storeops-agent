@@ -9,12 +9,25 @@ from .. import auth
 from ..database import get_db
 from ..models import DiagnosisRecord, Store
 from ..schemas import AdoptionRequest, DiagnosisRunRequest, RuleUpdateRequest
-from ..services import diagnosis as diag_service
+from ..services import diagnosis as diag_service, followups
 from ..services import wecom as wecom_service
 from ..services.export import MEDIA_CSV, attachment_response, csv_bytes
 from ..services.metrics import get_latest_date, parse_iso_date
 
 router = APIRouter(prefix="/api/diagnosis", tags=["diagnosis"])
+
+
+@router.get("/followups")
+def followup_list(region: str | None = None, store_id: str | None = None,
+                  page: int = 1, done: bool = False, db: Session = Depends(get_db)):
+    region, store_id = auth.restrict(db, region, store_id)
+    return followups.list_items(db, region, store_id, page, done)
+
+
+@router.post("/followups")
+def followup_save(payload: followups.Action, db: Session = Depends(get_db)):
+    auth.restrict(db, store_id=payload.store_id)
+    return followups.save(db, payload)
 
 
 @router.post("/run")
@@ -100,7 +113,7 @@ def export_records(
             it.get("store_id", ""), it.get("store_name", ""), it.get("region", ""), it.get("city", ""),
             it.get("store_format", ""), it.get("biz_date", ""), it.get("cause_category", ""),
             it.get("rule_code", ""), it.get("rule_name", ""), it.get("severity", ""), it.get("status", ""),
-            "已采纳" if adopted is True else ("已忽略" if adopted is False else "待处理"),
+            "已采纳" if adopted is True else ("已忽略" if adopted is False else "未反馈"),
             round(float(target.get("revenue") or 0), 2),
             _num(chg.get("revenue_chg")), _num(chg.get("traffic_chg")), _num(chg.get("ticket_chg")),
             _num(chg.get("waste_rate_diff")), it.get("main_cause", ""), it.get("suggestion", ""),

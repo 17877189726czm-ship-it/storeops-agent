@@ -5,9 +5,11 @@
 """
 from __future__ import annotations
 
+from .. import monitoring
 import json
 import re
 import threading
+import time
 from dataclasses import dataclass
 from typing import Any
 
@@ -22,6 +24,7 @@ class LLMResult:
 
     text: str
     provider: str  # dify | qwen
+    node_ms: dict[str, float] | None = None
 
 
 _JSON_FENCE = re.compile(r"^```(?:json)?\s*|\s*```$", re.MULTILINE)
@@ -56,6 +59,15 @@ class LLMGateway:
         self._dify_mode: str | None = None
         self._dify_mode_checked = False
         self.last_error: str = ""
+        self._retry_at = 0.0
+
+    def _record_dify_error(self, exc):
+        self.last_error = f"Dify 调用失败：{type(exc).__name__}"
+        if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 429:
+            raw = exc.response.headers.get("Retry-After", "").strip()
+            seconds = int(raw) if re.fullmatch(r"[0-9]{1,6}", raw) else 10
+            with self._lock:
+                self._retry_at = max(self._retry_at, time.monotonic() + max(1, seconds))
 
     # ---------- 配置状态 ----------
     @property
@@ -119,7 +131,7 @@ class LLMGateway:
         resp = httpx.post(
             url,
             trust_env=settings.llm_trust_env,
-            headers={
+            headers={**monitoring.headers(),
                 "Authorization": f"Bearer {settings.dify_api_key}",
                 "Content-Type": "application/json",
             },
@@ -133,7 +145,12 @@ class LLMGateway:
         )
         resp.raise_for_status()
         data = resp.json()
+        return self._workflow_output(data)
+
+    @staticmethod
+    def _workflow_output(data):
         run_data = data.get("data") or {}
+        monitoring.usage(run_data)
         if run_data.get("status") not in (None, "succeeded"):
             raise RuntimeError(f"Dify workflow 状态异常：{run_data.get('status')} {run_data.get('error')}")
         outputs = run_data.get("outputs") or {}
@@ -154,7 +171,7 @@ class LLMGateway:
         resp = httpx.post(
             url,
             trust_env=settings.llm_trust_env,
-            headers={
+            headers={**monitoring.headers(),
                 "Authorization": f"Bearer {settings.dify_api_key}",
                 "Content-Type": "application/json",
             },
@@ -169,19 +186,102 @@ class LLMGateway:
         )
         resp.raise_for_status()
         data = resp.json()
+        monitoring.chat_usage(data)
         answer = (data.get("answer") or "").strip()
         if not answer:
             raise RuntimeError("Dify chat 返回内容为空")
         return answer
 
+    def stream_narrative(self, system, user):
+        """只转发公开文本。完成事件确认后才把解读写进问答日志。"""
+        if time.monotonic() < self._retry_at:
+            return None
+        try:
+            mode = self._detect_dify_mode()
+            prompt = self._compose_dify_prompt(system, user)
+            body = {"response_mode":"streaming", "user":"store-ops-demo"}
+            if mode == "workflow":
+                path = "workflows/run"
+                body["inputs"] = {"task":"qa_narrative", "query":user, "context":prompt}
+            else:
+                path = "chat-messages"
+                body.update(inputs={}, query=prompt, conversation_id="")
+            with monitoring.model_call("dify", "qa_narrative"), httpx.stream("POST", f"{settings.dify_base_url.rstrip('/')}/v1/{path}",
+                              headers={**monitoring.headers(), "Authorization": f"Bearer {settings.dify_api_key}"},
+                              json=body, timeout=settings.dify_timeout, trust_env=settings.llm_trust_env) as resp:
+                resp.raise_for_status()
+                if "application/json" in resp.headers.get("content-type", ""):
+                    data = json.loads(resp.read())
+                    if mode == "chat":
+                        monitoring.chat_usage(data)
+                    text = self._workflow_output(data) if mode == "workflow" else data.get("answer")
+                    if not isinstance(text, str) or not text.strip():
+                        raise ValueError("empty")
+                    return LLMResult(text=text.strip(), provider="dify")
+                return (yield from self._read_narrative(resp.iter_lines(), mode))
+        except Exception as exc:
+            self._record_dify_error(exc)
+            return None
+
+    @staticmethod
+    def _read_narrative(lines, mode):
+        pieces = []
+        node_ms = {}
+        for line in lines:
+            if not line.startswith("data:"):
+                continue
+            payload = line[5:].strip()
+            if not payload or payload == "[DONE]":
+                continue
+            item = json.loads(payload)
+            event = item.get("event")
+            if event == "node_finished":
+                # 仅汇总耗时，节点输入、输出、提示词和内部标识不传给前端。
+                node = item.get("data") or {}
+                kind = node.get("node_type")
+                elapsed = node.get("elapsed_time")
+                if kind not in ("llm", "http-request", "knowledge-retrieval", "code"):
+                    kind = "other"
+                if isinstance(elapsed, (float, int)) and 0 <= elapsed < 86400:
+                    node_ms[kind] = round(node_ms.get(kind, 0) + 1000*elapsed, 2)
+                continue
+            if event == "error":
+                raise RuntimeError("stream_error")
+            if event == "workflow_finished" and mode == "workflow":
+                if (item.get("data") or {}).get("status") != "succeeded":
+                    raise RuntimeError("workflow_failed")
+                return LLMResult(text=LLMGateway._workflow_output(item), provider="dify", node_ms=node_ms)
+            if event == "message_end" and mode == "chat":
+                monitoring.chat_usage(item)
+                text = "".join(pieces).strip()
+                if not text:
+                    raise ValueError("empty")
+                return LLMResult(text=text, provider="dify", node_ms=node_ms)
+            if mode == "workflow" and event == "text_chunk":
+                chunk = item["data"].get("text")
+            elif mode == "chat" and event in ("message", "agent_message"):
+                chunk = item.get("answer")
+            else:
+                continue
+            if isinstance(chunk, str) and chunk:
+                pieces.append(chunk)
+                yield chunk
+        raise RuntimeError("stream_incomplete")
+
     def _call_dify(self, task: str, query: str, context: str) -> str:
         mode = self._detect_dify_mode()
-        if mode == "workflow":
-            return self._dify_workflow(task, query, context)
-        return self._dify_chat(task, query, context)
+        with monitoring.model_call("dify", task):
+            if mode == "workflow":
+                return self._dify_workflow(task, query, context)
+            return self._dify_chat(task, query, context)
 
     # ---------- 通义千问 ----------
     def _call_qwen(self, system: str, user: str, json_mode: bool, *, event: dict | None = None, timeout: float | None = None) -> str:
+        step = event["step"] if event and "step" in event else ("json" if json_mode else "text")
+        with monitoring.model_call("qwen", step):
+            return self._qwen_request(system, user, json_mode, event=event, timeout=timeout)
+
+    def _qwen_request(self, system: str, user: str, json_mode: bool, *, event: dict | None = None, timeout: float | None = None) -> str:
         payload: dict[str, Any] = {
             "model": settings.qwen_model,
             "messages": [
@@ -195,7 +295,7 @@ class LLMGateway:
         resp = httpx.post(
             f"{settings.qwen_base_url.rstrip('/')}/chat/completions",
             trust_env=settings.llm_trust_env,
-            headers={
+            headers={**monitoring.headers(),
                 "Authorization": f"Bearer {settings.dashscope_api_key}",
                 "Content-Type": "application/json",
             },
@@ -204,6 +304,7 @@ class LLMGateway:
         )
         resp.raise_for_status()
         data = resp.json()
+        monitoring.usage(data.get("usage"))
         if event is not None:
             event["tokens"] = (data.get("usage") or {}).get("total_tokens")
         content = data["choices"][0]["message"]["content"]
@@ -228,12 +329,12 @@ class LLMGateway:
 
     def generate_text(self, task: str, system: str, user: str, context: str = "") -> LLMResult | None:
         """生成自然语言文本（问数解读、排班说明、复盘报告）。失败返回 None 由调用方兜底。"""
-        if self.dify_configured:
+        if self.dify_configured and time.monotonic() >= self._retry_at:
             try:
                 prompt = self._compose_dify_prompt(system, user, context)
                 return LLMResult(text=self._call_dify(task, user, prompt), provider="dify")
             except Exception as exc:  # noqa: BLE001
-                self.last_error = f"Dify 调用失败：{type(exc).__name__}"
+                self._record_dify_error(exc)
         if self.qwen_configured:
             try:
                 return LLMResult(text=self._call_qwen(system, user, json_mode=False), provider="qwen")
@@ -243,12 +344,12 @@ class LLMGateway:
 
     def generate_json(self, task: str, system: str, user: str, context: str = "") -> LLMResult | None:
         """生成结构化 JSON（问数意图解析），失败返回 None 由规则解析兜底。"""
-        if self.dify_configured:
+        if self.dify_configured and time.monotonic() >= self._retry_at:
             try:
                 prompt = self._compose_dify_prompt(system, user, context)
                 return LLMResult(text=self._call_dify(task, user, prompt), provider="dify")
             except Exception as exc:  # noqa: BLE001
-                self.last_error = f"Dify 调用失败：{type(exc).__name__}"
+                self._record_dify_error(exc)
         if self.qwen_configured:
             try:
                 return LLMResult(text=self._call_qwen(system, user, json_mode=True), provider="qwen")

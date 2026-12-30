@@ -8,11 +8,12 @@
 from __future__ import annotations
 
 import random
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 
 from sqlalchemy import delete, func, insert, select
 from sqlalchemy.orm import Session
 
+from .sync_models import Version
 from .defaults import (
     CITY_LANDMARKS,
     FORMATS,
@@ -30,7 +31,7 @@ from .models import (
     DiagnosisRecord,
     DiagnosisRule,
     InventoryItem,
-    KnowledgeDoc,
+    KnowledgeDoc, KnowledgeTrash, KnowledgeVersion,
     WorkflowRun,
     QaLog,
     ReviewReport,
@@ -166,9 +167,10 @@ def seed_database(
         return {"skipped": True, "stores": existing, "start": earliest, "end": latest}
 
     if force:
+        db.execute(delete(Version).where(Version.source == "seed_inventory"))
         for model in (
             DiagnosisArchive, DiagnosisRecord, DiagnosisRule, ScheduleAdvice, WecomMessage, ReviewReport,
-            WorkflowRun, QaLog, InventoryItem, DailyMetric, KnowledgeDoc, Store,
+            WorkflowRun, QaLog, InventoryItem, DailyMetric, KnowledgeVersion, KnowledgeTrash, KnowledgeDoc, Store,
         ):
             db.execute(delete(model))
         db.commit()
@@ -280,6 +282,13 @@ def seed_database(
             )
     for i in range(0, len(inventory_rows), chunk_size):
         db.execute(insert(InventoryItem), inventory_rows[i : i + chunk_size])
+
+    # 本地库存只在实际生成时记录时间，不能冒充上游同步版本。
+    generated = datetime.now()
+    db.execute(insert(Version), [
+        dict(source="seed_inventory", store_id=profile["id"], biz_date=end_date, stamp=generated)
+        for profile in profiles
+    ])
 
     seed_reference(db)
     db.commit()

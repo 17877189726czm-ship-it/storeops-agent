@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 284" width="1200" height="284" role="img" aria-labelledby="title desc">
+<title id="title">StoreOps Agent · 连锁餐饮门店经营智能体</title>
+<desc id="desc">杭州人民广场店演示数据。实收五千五百五十一元二角一分，较过去四周同星期均值下降百分之二十七点四。</desc>
+<defs><linearGradient id="bg" x2="1" y2="0.35"><stop stop-color="#092e36"/><stop offset="1" stop-color="#08544d"/></linearGradient></defs>
+<rect width="1200" height="284" rx="22" fill="url(#bg)"/>
+<g font-family="Arial,Microsoft YaHei,Noto Sans CJK SC,sans-serif" fill="#f3fffa">
+<path d="M53 69V50M62 69V40M71 69V56M80 69V34" stroke="#67e8ba" stroke-width="6" stroke-linecap="round"/>
+<text x="101" y="63" font-size="18" letter-spacing="3" fill="#91edd0">RESTAURANT OPERATIONS</text>
+<text x="46" y="148" font-size="69" font-weight="700" letter-spacing="-2">StoreOps Agent</text>
+<text x="51" y="197" font-size="28" font-weight="600">连锁餐饮门店经营智能体</text>
+<text x="52" y="243" font-size="20" fill="#b1d9d2">经营问数　/　异常诊断　/　排班备货　/　经营复盘</text>
+<rect x="638" y="26" width="536" height="232" rx="16" fill="#062e32" fill-opacity=".74"/>
+<text x="669" y="69" font-size="21" font-weight="600">杭州人民广场店</text>
+<text x="1142" y="69" text-anchor="end" font-size="17" fill="#afd8cf">演示数据 · 2026-12-29</text>
+<text x="668" y="128" font-size="44" font-weight="700">¥5,551.21</text>
+<text x="1142" y="126" text-anchor="end" font-size="34" font-weight="700" fill="#ffbf89">−27.4%</text>
+<g font-size="17" fill="#d3eee8"><text x="669" y="177">当日实收</text><text x="669" y="219">近四周同星期均值</text><text x="1142" y="219" text-anchor="end">¥7,648.79</text></g>
+<path d="M830 171h148" stroke="#63e6b8" stroke-width="15"/><path d="M830 213h204" stroke="#78a5a3" stroke-width="15"/>
+</g></svg>

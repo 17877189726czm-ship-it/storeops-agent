@@ -11,7 +11,8 @@ import numpy as np
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from ..models import KnowledgeDoc
+from ..models import KnowledgeDoc, KnowledgeTrash
+from .knowledge_versions import catalog
 
 _CJK_RUN = re.compile(r"[\u4e00-\u9fff]+")
 _ALNUM = re.compile(r"[a-zA-Z0-9_.%]+")
@@ -42,17 +43,21 @@ ALIASES = {"人均消费":"客单价", "每单金额":"客单价", "实收":"营
 def chunks(text, size=210):
     """按段落、句子切分，超长句保留短重叠。"""
     for line in text.splitlines():
+        line = line.strip()
+        marker = re.match(r"【(?:第[0-9]+页|[^】]{0,40}第[0-9]+行)】", line)
+        prefix = marker[0] if marker and len(marker[0]) < size // 2 else ""
+        limit = size - len(prefix)
         part = ""
-        for sentence in re.split(r"(?<=[。！？；])", line.strip()):
-            if len(part) + len(sentence) > size and part:
-                yield part
+        for sentence in re.split(r"(?<=[。！？；])", line[len(prefix):]):
+            if len(part) + len(sentence) > limit and part:
+                yield prefix + part
                 part = ""
-            while len(sentence) > size:
-                yield sentence[:size]
-                sentence = sentence[max(1, size - 24):]
+            while len(sentence) > limit:
+                yield prefix + sentence[:limit]
+                sentence = sentence[max(1, limit - 24):]
             part += sentence
         if part:
-            yield part
+            yield prefix + part
 
 
 def expand(text):
@@ -105,15 +110,17 @@ def build_index(corpus):
     return items, counts, vocab, idf, norms, projection, dense, headlines, weights
 
 
-def search_docs(db: Session, query: str, doc_type: str | None = None, top_k: int = 3) -> list[dict]:
-    stmt = select(KnowledgeDoc).order_by(KnowledgeDoc.id)
-    if doc_type:
-        stmt = stmt.where(KnowledgeDoc.doc_type == doc_type)
-    docs = {d.id:d for d in db.scalars(stmt)}
+def active_docs():
+    return select(KnowledgeDoc).where(KnowledgeDoc.id.not_in(select(KnowledgeTrash.doc_id)))
+
+
+def search_docs(db: Session, query: str, doc_type: str | None = None, top_k: int = 3, *, scope=None, records=None) -> list[dict]:
+    rows = catalog(db, scope) if records is None else records
+    docs = {d.id:d for d in rows if not doc_type or doc_type==d.doc_type}
     if not docs or top_k <= 0:
         return []
     if not query.strip():
-        return list_docs(db, doc_type)[:top_k]
+        return list_docs(db, doc_type, records=rows)[:top_k]
     idx = build_index(tuple((d.id, d.title, d.tags, d.content) for d in docs.values()))
     if not idx:
         return []
@@ -153,7 +160,7 @@ def search_docs(db: Session, query: str, doc_type: str | None = None, top_k: int
                  + .20 * len(body) / len(terms) + .18 * len(headline) / len(terms))
         if focus and any(t in text for t in focus):
             score += .25
-        ranked.append(dict(id=doc.id, doc_type=doc.doc_type, title=doc.title, tags=doc.tags,
+        ranked.append(dict(version=doc.version, scope_type=doc.scope_type, scope_value=doc.scope_value, id=doc.id, doc_type=doc.doc_type, title=doc.title, tags=doc.tags,
                            content=doc.content, snippet=text, source=doc.source, chunk_id=f"{doc.id}:{number}",
                            score=round(float(score), 4), bm25=round(float(bm[i]), 4),
                            cosine=round(float(cosine[i]), 4), retrieval="hybrid" if dense is not None else "bm25"))
@@ -169,15 +176,20 @@ def search_docs(db: Session, query: str, doc_type: str | None = None, top_k: int
     return result
 
 
-def list_docs(db: Session, doc_type: str | None = None, q: str | None = None) -> list[dict]:
+def list_docs(db: Session, doc_type: str | None = None, q: str | None = None, *, records=None) -> list[dict]:
     """知识库列表：不带关键词时按类型顺序展示全部文档。"""
-    stmt = select(KnowledgeDoc)
-    if doc_type:
-        stmt = stmt.where(KnowledgeDoc.doc_type == doc_type)
-    docs = list(db.scalars(stmt).all())
+    docs = [d for d in (catalog(db) if records is None else records) if not doc_type or d.doc_type==doc_type]
     if q and q.strip():
-        ranked = search_docs(db, q.strip(), doc_type=doc_type, top_k=len(docs) or 10)
-        return ranked
+        ranked = search_docs(db, q.strip(), doc_type=doc_type, top_k=len(docs) or 10, records=docs)
+        # 库管理还要支持单字、文件名、来源和精确词检索，不能只依赖段落排名。
+        term = q.strip().casefold()
+        matches = [d for d in docs if any(term in text.casefold() for text in
+                   (d.title, d.source, d.tags, d.content))]
+        by_id = {r["id"]: r for r in ranked}
+        exact = [by_id.pop(d.id, None) or dict(id=d.id, title=d.title, source=d.source,
+                 doc_type=d.doc_type, tags=d.tags, content=d.content,
+                 snippet=d.content[:120], score=None) for d in matches]
+        return exact + list(by_id.values())
     type_rank = {t: i for i, t in enumerate(DOC_TYPE_ORDER)}
     docs.sort(key=lambda d: (type_rank.get(d.doc_type, 99), d.id))
     return [

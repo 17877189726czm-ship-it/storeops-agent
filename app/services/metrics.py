@@ -132,6 +132,23 @@ CHANGE_FIELD_MAP: dict[str, str] = {
 }
 
 
+def matches_threshold(value: float | None, op: str, threshold) -> bool:
+    """排名筛选和诊断规则共用。缺失值不命中，区间包含两个端点。"""
+    if value is None:
+        return False
+    if op == "<":
+        return value < threshold
+    if op == "<=":
+        return value <= threshold
+    if op == ">":
+        return value > threshold
+    if op == ">=":
+        return value >= threshold
+    if op == "between":
+        return threshold[0] <= value <= threshold[1]
+    return False
+
+
 def compute_changes(target: dict, baseline: dict | None) -> dict:
     """计算目标快照相对基线的变化：除损耗率用百分点外，其余为百分比。"""
     changes: dict[str, float | None] = {}
@@ -297,10 +314,10 @@ def fmt_money(value: float | None, digits: int = 0) -> str:
 
 
 def fmt_money_exact(value: float | None) -> str:
-    """人民币金额（完整千分位）。"""
+    """人民币金额（千分位，保留到分）。"""
     if value is None:
         return "—"
-    return f"¥{value:,.0f}"
+    return f"¥{value:,.2f}"
 
 
 def fmt_int(value: float | None) -> str:

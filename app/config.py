@@ -29,9 +29,10 @@ class Settings(BaseSettings):
 
     # 外部数据接入，默认关闭，防止演示源写入已有业务库
     sync_enabled: bool = False
-    pos_url: str = "http://127.0.0.1:8001"
-    inventory_url: str = "http://127.0.0.1:8002"
-    sync_api_key: str = ""
+    sync_demo: bool = False
+    pos_url: str = Field(default="http://127.0.0.1:8001", repr=False, exclude=True)
+    inventory_url: str = Field(default="http://127.0.0.1:8002", repr=False, exclude=True)
+    sync_api_key: str = Field(default="", repr=False, exclude=True)
     pos_minutes: int = Field(5, ge=1, le=1440)
     inventory_minutes: int = Field(15, ge=1, le=1440)
     diagnosis_minutes: int = Field(15, ge=1, le=1440)
@@ -39,11 +40,11 @@ class Settings(BaseSettings):
     # ---------- 数据层 ----------
     # auto: 填了 MYSQL_USER + MYSQL_PASSWORD 走 MySQL，否则回退 SQLite；也可显式 mysql / sqlite
     db_backend: str = "auto"
-    database_url: str = ""
+    database_url: str = Field(default="", repr=False, exclude=True)
     mysql_host: str = "127.0.0.1"
     mysql_port: int = 3306
     mysql_user: str = ""
-    mysql_password: str = ""
+    mysql_password: str = Field(default="", repr=False, exclude=True)
     mysql_db: str = "store_ops_demo"
     mysql_pool_size: int = Field(10, ge=1, le=128)
     mysql_max_overflow: int = Field(20, ge=0, le=128)
@@ -52,7 +53,7 @@ class Settings(BaseSettings):
     sqlite_path: str = ""
 
     # ---------- 缓存 ----------
-    redis_url: str = ""
+    redis_url: str = Field(default="", repr=False, exclude=True)
     redis_max_connections: int = Field(32, ge=1, le=512)
     auth_enabled: bool = False
     auth_session_minutes: int = Field(480, ge=1, le=1440)
@@ -60,31 +61,33 @@ class Settings(BaseSettings):
     cache_ttl_seconds: int = 120
 
     # ---------- 大模型 ----------
-    dify_base_url: str = ""
-    dify_api_key: str = ""
+    dify_base_url: str = Field(default="", repr=False, exclude=True)
+    dify_api_key: str = Field(default="", repr=False, exclude=True)
     dify_app_type: str = "auto"  # auto | workflow | chat
     dify_timeout: float = 45.0
-    dify_chatflow_key: str = Field(default="", repr=False)
-    dify_chatflow_grants: dict[str, str] = {}
+    dify_chatflow_key: str = Field(default="", repr=False, exclude=True)
+    dify_chatflow_grants: dict[str, str] = Field(default_factory=dict, repr=False, exclude=True)
     dify_chatflow_demo_day: str = ""
-    workflow_tools_key: str = ""
-    workflow_dify_users: dict[str, str] = {}  # 仅供独立 14E 网关使用
+    workflow_tools_key: str = Field(default="", repr=False, exclude=True)
+    workflow_dify_users: dict[str, str] = Field(default_factory=dict, repr=False, exclude=True)  # 仅供独立 14E 网关使用
     workflow_cloud_enabled: bool = False
     workflow_attempts: int = Field(default=2, ge=1, le=3)
     workflow_timeout: float = Field(default=12, gt=0, le=60)
     workflow_scope: str = ""  # 固定 group / region:华东 / store:S0001
-    workflow_chat_key: str = ""
-    workflow_stage_keys: dict[str, str] = {}
+    workflow_chat_key: str = Field(default="", repr=False, exclude=True)
+    workflow_stage_keys: dict[str, str] = Field(default_factory=dict, repr=False, exclude=True)
     workflow_dataset_id: str = ""
-    workflow_dataset_key: str = ""
+    workflow_dataset_key: str = Field(default="", repr=False, exclude=True)
     llm_trust_env: bool = False
-    dashscope_api_key: str = ""
+    dashscope_api_key: str = Field(default="", repr=False, exclude=True)
+    qwen_input_cny_per_million: float | None = Field(None, ge=0, le=1e9, allow_inf_nan=False)
+    qwen_output_cny_per_million: float | None = Field(None, ge=0, le=1e9, allow_inf_nan=False)
     qwen_model: str = "qwen-plus"
-    qwen_base_url: str = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+    qwen_base_url: str = Field(default="https://dashscope.aliyuncs.com/compatible-mode/v1", repr=False, exclude=True)
     llm_timeout: float = 45.0
 
     # ---------- 企业微信 ----------
-    wecom_webhook_url: str = ""
+    wecom_webhook_url: str = Field(default="", repr=False, exclude=True)
     wecom_timeout: float = 10.0
 
     # ---------- 数据初始化 ----------

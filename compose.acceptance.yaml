@@ -1,0 +1,58 @@
+# 仅供 scripts/accept_stack.py 创建的临时项目使用，无宿主机端口和外部卷。
+services:
+  app:
+    build: .
+    environment:
+      STOREOPS_SKIP_DOTENV: "1"
+      TZ: Asia/Shanghai
+      DB_BACKEND: mysql
+      MYSQL_HOST: mysql
+      MYSQL_USER: probe
+      MYSQL_DB: storeops_acceptance
+      MYSQL_PASSWORD: ${PROBE_DB_PASSWORD:?required}
+      REDIS_URL: redis://:${PROBE_CACHE_PASSWORD:?required}@redis:6379/0
+      AUTH_ENABLED: "true"
+      AUTO_SEED: "true"
+      SEED_STORES: "24"
+      SEED_DAYS: "42"
+      SYNC_ENABLED: "false"
+      SCHEDULER_ENABLED: "false"
+      DIFY_BASE_URL: ${PROBE_DIFY_URL:-}
+      DIFY_API_KEY: ${PROBE_DIFY_KEY:-}
+      DIFY_APP_TYPE: ${PROBE_DIFY_TYPE:-auto}
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/readyz', timeout=4)"]
+      interval: 5s
+      timeout: 6s
+      retries: 18
+      start_period: 40s
+  mysql:
+    image: mysql:8.4
+    environment:
+      MYSQL_RANDOM_ROOT_PASSWORD: "yes"
+      MYSQL_DATABASE: storeops_acceptance
+      MYSQL_USER: probe
+      MYSQL_PASSWORD: ${PROBE_DB_PASSWORD:?required}
+      TZ: Asia/Shanghai
+    command: ["--character-set-server=utf8mb4", "--collation-server=utf8mb4_0900_ai_ci", "--default-time-zone=+08:00"]
+    healthcheck:
+      test: ["CMD-SHELL", 'MYSQL_PWD="$$MYSQL_PASSWORD" mysql -h 127.0.0.1 -u probe storeops_acceptance -e "SELECT 1"']
+      interval: 4s
+      timeout: 4s
+      retries: 25
+      start_period: 25s
+  redis:
+    image: redis:7-alpine
+    environment:
+      REDISCLI_AUTH: ${PROBE_CACHE_PASSWORD:?required}
+    command: ["sh", "-c", 'exec redis-server --requirepass "$$REDISCLI_AUTH" --save ""']
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli ping | grep -qx PONG"]
+      interval: 4s
+      timeout: 3s
+      retries: 12

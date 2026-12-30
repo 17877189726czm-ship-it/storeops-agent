@@ -3,6 +3,7 @@
 Views.sync = {
   async mount(root) {
     const s = await api.get("/api/sync/status");
+    let loadedAt = Date.now();
     if (State.view !== "sync") return;
     const sources = {pos:"POS 收银系统", inventory:"库存系统"};
     const types = {full:"全量", incremental:"增量", manual:"补同步"};
@@ -16,15 +17,22 @@ Views.sync = {
     root.innerHTML = `<div class="view" id="sync-page" style="display:grid;gap:16px;grid-template-columns:minmax(0,1fr)">
       <section class="panel"><div class="panel-head"><div>
         <div class="panel-title"><span class="bar"></span>集团数据源 · ${s.stores} 家门店</div>
-        <div class="panel-sub">${s.enabled ? "同步范围独立于经营看板，按下方选项执行" : "接入已关闭。使用 python scripts/start_demo.py 启动独立演示环境。"}</div></div>
+        <div class="panel-sub">${s.enabled ? "集团级设置 · 同步范围独立于当前门店和区域" : "当前环境未配置上游接口"}</div></div>
         <button class="btn" data-op="reload">刷新</button></div>
         <div class="panel-body ops-grid">${Object.entries(sources).map(([key,name]) => `
           <div class="ops-tile"><div class="flex gap8 wrap"><strong>${name}</strong>
-            <span class="tag tag-gray">${s.scheduled ? "每 "+s.intervals[key]+" 分钟" : "未定时"}</span></div>
-            <div class="small muted mt12">最近成功快照　${stamp(s.checkpoints[key])}</div>
+            <span class="tag tag-gray" data-rate="${key}"></span></div>
+            <div class="small muted mt12" data-clock="${key}"></div>
+            ${s.scheduled ? `<form data-plan="${key}" class="live-filters">
+            <label><input type="checkbox" name="active" ${s.timing.sources[key].active?"checked":""}> 自动同步</label>
+            <label>每 <input class="input" name="minutes" type="number" min="1" max="1440" required value="${s.intervals[key]}" style="width:78px"> 分钟</label>
+            <button class="btn btn-sm" type="submit">保存</button></form>` : ""}
             <div class="flex gap8 mt12"><button class="btn btn-sm" data-op="check" data-key="${key}" ${disabled}>测试连接</button>
             <button class="btn btn-sm" data-op="run" data-key="${key}" ${disabled}>增量同步</button></div>
           </div>`).join("")}</div>
+        <div class="live-note plan-note">${s.enabled ?
+          (s.timing.demo?"模拟数据 · ":"")+(s.scheduled?"按服务器时间从零点起计。暂停仅影响该来源的定时拉取和补同步，仍可手动同步，服务启动时仍会拉取。":"定时服务未运行，请在服务端启用 SCHEDULER_ENABLED 后重启。")+" 网络超时或临时服务错误最多自动重试 3 次。"
+          :"当前只展示本地数据。需要体验自动更新时，请双击 StoreOps-Sync.cmd 或在项目目录运行 python scripts/start_demo.py，打开终端提示的新地址。真实数据源需由管理员配置接口和密钥。"}</div>
         <form class="panel-body flex gap8 wrap" id="sync-form">
           <select class="select" name="source" aria-label="选择来源"><option value="all">全部来源</option><option value="pos">POS</option><option value="inventory">库存</option></select>
           <select class="select" name="sync_type" aria-label="同步方式"><option value="incremental">增量同步</option><option value="full">全量同步</option><option value="manual">指定日期补同步</option></select>
@@ -47,6 +55,60 @@ Views.sync = {
           <td><button class="btn btn-sm" data-op="detail" data-key="${t.id}">详情</button></td></tr>`).join("") ||
           '<tr><td colspan="9">暂无同步任务</td></tr>'}</tbody></table></div>
       </section></div>`;
+    const page = $("#sync-page");
+    const updateClock = () => {
+      for(const [key,p] of Object.entries(s.timing.sources)){
+        const wait=Math.max(0,p.seconds-Math.floor((Date.now()-loadedAt)/1000));
+        const minutes=Math.floor(wait/60);
+        const alert=p.status==="failed"?"同步失败":p.status==="partial"?"部分失败":p.status==="running"?"同步中":
+          s.enabled && (!p.snapshot || (Date.parse(s.timing.now)-Date.parse(p.snapshot))>120000*p.minutes)?"快照可能过期":"";
+        const node=page.querySelector('[data-clock="'+key+'"]');
+        page.querySelector('[data-rate="'+key+'"]').textContent=p.running?"每 "+p.minutes+" 分钟":s.scheduled?"已暂停":"未定时";
+        node.textContent="成功快照 "+stamp(p.snapshot)+(alert?" · "+alert:"")+(p.running?"\n下次计划 "+stamp(p.next_at)+" · "+minutes+" 分 "+wait%60+" 秒":"");
+        node.classList.toggle("sync-alert",!!alert);
+      }
+    };
+    updateClock();
+    let polling=false;
+    const timer=setInterval(async()=>{
+      if(!page.isConnected){clearInterval(timer);return;}
+      if(document.hidden)return;
+      updateClock();
+      if(!s.enabled || polling || (Date.now()-loadedAt<15000 && !Object.values(s.timing.sources).some(p=>p.running && p.seconds*1000+1200<Date.now()-loadedAt)))return;
+      polling=true;
+      try {
+        const data=await api.get("/api/sync/status");
+        if(!page.isConnected)return;
+        if((JSON.stringify(data.tasks)!==JSON.stringify(s.tasks) ||
+            Object.keys(sources).some(k=>data.timing.sources[k].active!==s.timing.sources[k].active || data.intervals[k]!==s.timing.sources[k].minutes))
+            && !page.querySelector("input:focus,select:focus,[data-dirty],button:disabled[data-op=run]")){
+          await Views.sync.mount(root);return;
+        }
+        s.timing=data.timing;loadedAt=Date.now();updateClock();
+        for(const plan of page.querySelectorAll("[data-plan]:not([data-dirty])")){
+          if(plan.matches(":focus-within")) continue;
+          const source=plan.dataset.plan;
+          plan.elements.active.checked=s.timing.sources[source].active;
+          plan.elements.minutes.value=s.timing.sources[source].minutes;
+        }
+      } catch(e){loadedAt=Date.now();page.querySelector(".panel-sub").textContent="状态读取失败，请刷新重试";}
+      finally{polling=false;}
+    },1000);
+    page.oninput=e=>{if(e.target.form)e.target.form.dataset.dirty="1";};
+    for(const plan of page.querySelectorAll("[data-plan]")){
+      plan.onsubmit=async e=>{
+        e.preventDefault();
+        const button=plan.querySelector("button");
+        button.disabled=true;
+        try {
+          const source=plan.dataset.plan;
+          s.timing=await api.post("/api/sync/plan",{source,active:plan.elements.active.checked,minutes:Number(plan.elements.minutes.value)});
+          loadedAt=Date.now();updateClock();delete plan.dataset.dirty;
+          toast(sources[source]+"计划已保存","ok");
+        } catch(err){toast(err.message,"err");}
+        finally{button.disabled=false;}
+      };
+    }
     const form = $("#sync-form");
     form.elements.sync_type.onchange = () => {
       $("#sync-range").style.display = form.elements.sync_type.value==="manual" ? "flex":"none";

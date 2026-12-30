@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import date, datetime
+from sqlalchemy.dialects.mysql import MEDIUMTEXT
 
 from sqlalchemy import (
     Boolean,
@@ -119,6 +120,26 @@ class DiagnosisRecord(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
 
 
+class StoreFollowup(Base):
+    """保留执行时的事实，诊断重扫或库存覆盖后仍可复查。"""
+
+    __tablename__ = "store_followups"
+    __table_args__ = (
+        UniqueConstraint("store_id", "day", "kind", "subject", name="uq_store_followup_issue"),
+        Index("ix_store_followup_time", "store_id", "created_at"),
+    )
+    id: Mapped[int] = mapped_column(primary_key=True)
+    store_id: Mapped[str] = mapped_column(String(16), ForeignKey("stores.id"))
+    day: Mapped[date] = mapped_column(Date)
+    kind: Mapped[str] = mapped_column(String(16))
+    subject: Mapped[str] = mapped_column(String(40))
+    title: Mapped[str] = mapped_column(String(96))
+    action: Mapped[str] = mapped_column(String(300))
+    actor: Mapped[str] = mapped_column(String(128))
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
+    stock_days: Mapped[float | None] = mapped_column(Float, nullable=True)
+
+
 class DiagnosisArchive(Base):
     """重扫后已不再命中的已处理诊断，独立保存，不参与当前异常统计。"""
 
@@ -224,6 +245,29 @@ class KnowledgeDoc(Base):
     content: Mapped[str] = mapped_column(Text)
     source: Mapped[str] = mapped_column(String(60), default="集团运营中心")
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
+
+
+class KnowledgeVersion(Base):
+    """文档快照。原有 knowledge_docs 不需要改表。"""
+    __tablename__ = "knowledge_versions"
+    doc_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    number: Mapped[int] = mapped_column(Integer, primary_key=True)
+    scope_type: Mapped[str] = mapped_column(String(12))
+    scope_value: Mapped[str] = mapped_column(String(80))
+    audience: Mapped[str] = mapped_column(String(16))
+    starts_at: Mapped[datetime | None] = mapped_column(DateTime)
+    ends_at: Mapped[datetime | None] = mapped_column(DateTime)
+    published_at: Mapped[datetime] = mapped_column(DateTime)
+    author: Mapped[str] = mapped_column(String(120))
+    restored_from: Mapped[int | None] = mapped_column(Integer)
+    snapshot: Mapped[str] = mapped_column(Text().with_variant(MEDIUMTEXT(), "mysql"))
+
+
+class KnowledgeTrash(Base):
+    """保留原文和文档 ID，移入回收站后停止检索。"""
+    __tablename__ = "knowledge_trash"
+    doc_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    deleted_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
 
 
 class QaLog(Base):

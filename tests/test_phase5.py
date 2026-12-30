@@ -200,3 +200,49 @@ def test_diagnosis_record_scope(client, secured, tokens, db):
     path = f"/api/diagnosis/records/{rec.id}"
     assert client.patch(path, headers=tokens["manager"], json={"adopted":True}).status_code == 403
     assert client.post(path + "/push", headers=tokens["ops"]).status_code == 403
+
+
+@pytest.mark.parametrize("endpoint", ["qa/ask", "workflows/run?local_only=true"])
+def test_answer_refreshes_only_admin_stats(client, secured, tokens, endpoint, monkeypatch):
+    from app.services import overview
+    original = overview._build_overview
+    builds = []
+
+    def counted(*args):
+        builds.append(args[-1])
+        return original(*args)
+
+    monkeypatch.setattr(overview, "_build_overview", counted)
+    cache.invalidate_prefix("overview:")
+
+    def read(role):
+        r = client.get("/api/overview", headers=tokens[role])
+        assert r.status_code == 200
+        return r.json()
+
+    manager = read("manager")
+    region = read("ops")
+    baseline = read("admin")["ops"]["qa_total"]
+    answer = client.post("/api/" + endpoint, headers=tokens["manager"], json={"query":"昨天营业额"})
+    assert answer.json()["hit"]
+    assert read("manager") == manager and read("ops") == region
+    assert read("admin")["ops"]["qa_total"] == baseline + 1
+    assert builds == [True, True, False, False]
+    cache.invalidate_prefix("overview:")
+    read("manager")
+    assert len(builds) == 5
+
+
+def test_stats_match_log_rows(db):
+    from app.services.qa import qa_stats
+    db.add_all([QaLog(query="测试", session_id="stats", mode=mode, feedback=feedback, hit=hit, latency_ms=ms)
+                for mode, feedback, hit, ms in [("chatflow", "up", True, 13), ("rule", "down", False, 25)]])
+    db.flush()
+    logs = db.scalars(select(QaLog)).all()
+    scored = [r for r in logs if r.mode != "chatflow"]
+    result = qa_stats(db)
+    assert result["total"] == len(logs) and result["hit_samples"] == len(scored)
+    assert result["hits"] == sum(r.hit for r in scored)
+    for rating in ("up", "down"):
+        assert result[rating] == sum(r.feedback == rating for r in logs)
+    assert result["avg_latency_ms"] == round(sum(r.latency_ms for r in logs) / len(logs), 1)

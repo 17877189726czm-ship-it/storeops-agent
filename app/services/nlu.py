@@ -16,10 +16,10 @@ from ..defaults import FORMATS, REGION_CITIES, REGIONS
 
 # ---------- 关键词表 ----------
 METRIC_KEYWORDS: list[tuple[str, list[str]]] = [
-    ("revenue", ["营业额", "营收", "销售额", "销售收入", "流水", "业绩", "收入"]),
-    ("traffic", ["客流量", "客流", "来客数", "进店人数", "进店量"]),
-    ("orders", ["订单量", "订单数", "成交单数", "单量", "订单"]),
-    ("avg_ticket", ["客单价", "笔单价", "人均消费", "均价"]),
+    ("revenue", ["营业额", "营收", "销售额", "销售收入", "流水", "业绩", "收入", "卖了多少钱", "营业鹅", "营页额"]),
+    ("traffic", ["客流量", "客流", "来客数", "进店人数", "进店量", "来了多少人"]),
+    ("orders", ["订单量", "订单数", "成交单数", "单量", "订单", "出了多少单"]),
+    ("avg_ticket", ["客单价", "笔单价", "每单平均多少钱", "均价"]),
     ("table_turnover", ["翻台率", "翻台"]),
     ("waste_rate", ["损耗率", "报损率", "损耗", "报损"]),
     ("conversion_rate", ["成交转化率", "转化率", "进店转化"]),
@@ -39,7 +39,7 @@ CHG_KEY_BY_METRIC = {
 VALID_METRICS = [k for k, _ in METRIC_KEYWORDS]
 VALID_INTENTS = ["metric_rank", "metric_trend", "metric_compare", "metric_query", "diagnose", "knowledge", "schedule"]
 VALID_DIMENSIONS = ["store", "region", "city", "format", "weekday", "date", "none"]
-VALID_OPS = {"<", "<=", ">", ">=", "between"}
+VALID_OPS = {"<", "<=", ">", ">="}
 ALL_CITIES = [c for cities in REGION_CITIES.values() for c in cities]
 FORMAT_ALIASES: list[tuple[str, str]] = [
     ("交通枢纽", "交通枢纽店"), ("枢纽", "交通枢纽店"),
@@ -51,8 +51,8 @@ FULLWIDTH = str.maketrans("０１２３４５６７８９", "0123456789")
 CN_NUM = {"零": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
 TREND_WORDS = ["趋势", "走势", "怎么变化", "如何变化", "每天", "每日", "逐日", "按天", "曲线"]
 RANK_WORDS = ["哪家", "哪个门店", "哪个店", "哪几家", "哪些门店", "哪些店", "哪些", "排名", "排行", "top", "前几", "后几", "倒数", "最高", "最低", "最差", "最好", "最多", "最少", "垫底", "领先", "排名前", "排名后"]
-DIAGNOSE_WORDS = ["为什么", "为何", "原因", "咋回事", "怎么回事", "诊断", "异常原因", "怎么下滑", "怎么下降", "为什么下滑", "为什么下降", "什么导致"]
-SCHEDULE_WORDS = ["排班", "人手", "备货", "备多少", "进货", "采购", "订货", "怎么排", "用工", "缺人", "高峰支援", "排几个人"]
+DIAGNOSE_WORDS = ["有哪些异常", "有什么异常", "有啥异常", "为什么", "为何", "原因", "咋回事", "怎么回事", "诊断", "异常原因", "怎么下滑", "怎么下降", "为什么下滑", "为什么下降", "什么导致"]
+SCHEDULE_WORDS = ["安排人员", "人员安排", "安排几个人", "安排人手", "排班", "人手", "备货", "备多少", "进货", "采购", "订货", "怎么排", "用工", "缺人", "高峰支援", "排几个人"]
 KNOWLEDGE_WORDS = ["规范", "标准", "口径", "怎么算", "怎么计算", "如何计算", "如何算", "计算公式", "计算方式", "怎么统计", "定义", "规定", "流程", "sop", "指引", "制度", "审批", "巡店", "方法论", "复盘方法", "怎么复盘", "怎么订货", "怎么备货", "怎么排班", "如何排班", "如何订货"]
 
 
@@ -109,7 +109,7 @@ def resolve_time_range(text: str, data_end: date, *, today: date | None = None) 
     if any(w in text for w in ["前天"]):
         d = today - timedelta(days=2)
         return d, d, "前天", True
-    if any(w in text for w in ["昨天", "昨日"]):
+    if any(w in text for w in ["昨天", "昨日", "昨儿"]):
         d = today - timedelta(days=1)
         return d, d, "昨天", True
     if any(w in text for w in ["今天", "今日"]):
@@ -445,10 +445,30 @@ A: {{"intent":"diagnose","metrics":["revenue"],"dimension":"store","date_range":
 
 
 _TIME_SIGNAL_RE = re.compile(
-    r"(昨天|昨日|前天|今天|今日|明天|后天|最近|过去|近\s*[0-9一二两三四五六七八九十半]"
+    r"(昨天|昨日|昨儿|前天|今天|今日|明天|后天|最近|过去|近\s*[0-9一二两三四五六七八九十半]"
     r"|\d+\s*(?:天|日|周|个月|月|季度|年)|\d{4}[-/.]\d{1,2}|\d{1,2}[-/.]\d{1,2}"
     r"|周|星期|礼拜|月|季度|年|假期|节假|元旦|春节|国庆|周末)"
 )
+
+
+def validated_model_query(candidate, rules, explicit, data_end, query):
+    """校验模型结构与用户明示条件。返回 None 由调用者重试或回退到规则。"""
+    if not candidate:
+        return None
+    fields = ("dimension", "filters", "condition", "sort", "rank_by", "limit")
+    defaults = {key: rules[key] for key in fields}
+    try:
+        raw = QueryOutput.model_validate({**defaults, **candidate}).model_dump()
+    except ValueError:
+        return None
+    if explicit["metrics"] and raw["metrics"] != rules["metrics"]:
+        return None
+    if raw["filters"]["store_ids"] and not rules["filters"]["store_ids"]:
+        return None
+    for key, values in rules["filters"].items():
+        if values and set(values) != set(raw["filters"][key]):
+            return None
+    return normalize_llm_query(raw, data_end, query)
 
 
 def normalize_llm_query(data: dict, data_end: date, query: str | None = None) -> dict | None:
@@ -498,7 +518,7 @@ def normalize_llm_query(data: dict, data_end: date, query: str | None = None) ->
         elif op not in VALID_OPS or not isinstance(value, (int, float)):
             condition = None
         else:
-            condition = {"metric": metric, "op": op, "value": float(value) if op != "between" else value}
+            condition = {"metric": metric, "op": op, "value": float(value)}
     else:
         condition = None
     sort = data.get("sort") if data.get("sort") in ("asc", "desc") else "desc"
@@ -519,12 +539,17 @@ def normalize_llm_query(data: dict, data_end: date, query: str | None = None) ->
 FOLLOWUP_PREFIXES = ("那", "再看", "还有", "其中", "只", "换成", "改成", "如果", "他们", "这些", "同样", "再按", "再", "对比一下", "另外")
 
 
+def metric_followup(query: str) -> bool:
+    q = query.strip().rstrip("？?。！!")
+    return q.endswith("呢") and any(q[:-1] == word for word, _ in _METRIC_WORD_TO_KEY)
+
+
 def is_followup_query(query: str, explicit: dict) -> bool:
     """判断是否为承接上一轮的追问（如“那华东区呢”“只看商场店”），避免新话题误继承上下文。"""
     q = (query or "").strip()
     if not q:
         return False
-    if len(q) <= 12 and any(q.startswith(p) for p in FOLLOWUP_PREFIXES):
+    if metric_followup(q) or (len(q) <= 12 and any(q.startswith(p) for p in FOLLOWUP_PREFIXES)):
         return True
     # 极短且未给出任何指标/时间/维度/过滤/条件信号，例如“为什么”“看看客流”
     if len(q) <= 8 and not any(explicit.get(k) for k in ("time", "metrics", "dimension", "filters", "condition")):
@@ -542,9 +567,10 @@ def merge_with_context(parsed: dict, explicit: dict, last: dict | None, query: s
         merged["date_range"] = last["date_range"]
     if not explicit.get("metrics") and last.get("metrics"):
         merged["metrics"] = last["metrics"]
-    if not explicit.get("condition") and last.get("condition"):
+    if not explicit.get("condition") and last.get("condition") and not metric_followup(query):
         merged["condition"] = last["condition"]
-    if not explicit.get("dimension") and last.get("intent") and last.get("dimension"):
+    inherit_view = not metric_followup(query) or last.get("intent") in ("metric_query", "metric_rank", "metric_trend", "metric_compare")
+    if inherit_view and not explicit.get("dimension") and last.get("intent") and last.get("dimension"):
         merged["intent"] = last["intent"]
         merged["dimension"] = last["dimension"]
         merged["sort"] = last.get("sort", merged["sort"])

@@ -1,10 +1,13 @@
 """经营问数路由。"""
 from __future__ import annotations
 
+from .. import monitoring
+import json
 from datetime import datetime
 
-from fastapi import APIRouter, Depends, HTTPException
-from fastapi.responses import Response
+from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.encoders import jsonable_encoder
+from fastapi.responses import Response, StreamingResponse
 from sqlalchemy.orm import Session
 
 from .. import auth
@@ -19,8 +22,23 @@ from ..services.export import MEDIA_CSV, MEDIA_MD, attachment_response, csv_byte
 router = APIRouter(prefix="/api/qa", tags=["qa"])
 
 
+def _events(first, steps, sid):
+    yield json.dumps(first, ensure_ascii=False) + "\n"
+    try:
+        result = next(steps)
+        while "delta" in result:
+            yield json.dumps(result, ensure_ascii=False) + "\n"
+            result = next(steps)
+        if sid:
+            result["session_id"] = sid
+        yield json.dumps({"result": jsonable_encoder(result)}, ensure_ascii=False) + "\n"
+    except Exception as exc:
+        monitoring.error(exc)
+        yield json.dumps({"error": "解读未完成，请稍后核对查询结果。"}) + "\n"
+
+
 @router.post("/ask")
-def ask(payload: AskRequest, db: Session = Depends(get_db)) -> dict:
+def ask(payload: AskRequest, request: Request, db: Session = Depends(get_db)) -> dict:
     """自然语言问数：返回解读、ECharts 图表配置、明细表、结构化解析、来源与下钻建议。"""
     query = payload.query.strip()
     if not query:
@@ -40,8 +58,15 @@ def ask(payload: AskRequest, db: Session = Depends(get_db)) -> dict:
         else:
             if previous:
                 cache.delete(key)
-            result = qa_service.ask(db, query=query, session_id=payload.session_id, role=payload.role,
-                                    scope=payload.scope.model_dump())
+            streaming = "application/x-ndjson" in request.headers.get("accept", "")
+            steps = qa_service.ask_steps(db, query=query, session_id=payload.session_id, stream=streaming,
+                                         role=payload.role, scope=payload.scope.model_dump())
+            result = next(steps)
+            if "preview" in result:
+                if streaming:
+                    return StreamingResponse(_events(result, steps, sid), media_type="application/x-ndjson",
+                                             headers={"Cache-Control":"no-store", "X-Accel-Buffering":"no"})
+                result = next(steps)
         if sid:
             result["session_id"] = sid
         return result
@@ -64,7 +89,7 @@ def feedback(log_id: int, payload: FeedbackRequest, db: Session = Depends(get_db
     if "account" in db.info:
         from ..models import QaLog
         log = db.get(QaLog, log_id)
-        if not log or not log.session_id.startswith(db.info["account"].id + "."):
+        if not auth.owns_log(db, log):
             raise HTTPException(404, "问数记录不存在")
     result = qa_service.submit_feedback(db, log_id, payload.feedback)
     if result is None:

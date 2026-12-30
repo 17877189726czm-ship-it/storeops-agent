@@ -4,7 +4,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from . import qa, review, scheduling
+from . import charts, qa, review, scheduling
 from .metrics import get_latest_date, get_prev_period, pct_change
 from .nlu import parse_with_rules
 
@@ -83,10 +83,11 @@ def compare_periods(db, shops, parsed):
         if key in ("waste_rate", "conversion_rate"):
             change = f"{b[key] - a[key]:+.2f} 个百分点"
         old, new = (qa._fmt_metric(key, x[key], exact=True) for x in (a, b))
-        lines.append(f"- {label}从 {old} 到 **{new}**，变化 {change}。")
+        gap = f"，差额 {b[key] - a[key]:+,.2f} 元" if key == "revenue" else ""
+        lines.append(f"- {label}从 {old} 到 **{new}**，变化 {change}{gap}。")
         rows.append(dict(metric=label, previous=old, current=new, change=change))
     primary = metrics[0]
-    chart = qa._vertical_bar_option("相邻周期对比", ["上期", "本期"],
+    chart = charts.vertical_bar_option("相邻周期对比", ["上期", "本期"],
         [dict(name=qa._metric_label(primary), data=[a[primary], b[primary]])])
     columns = [dict(key=k, label=v) for k,v in zip(rows[0], ["指标","上期","本期","变化"])]
     return dict(answer_md="\n".join(lines), hit=True, chart=chart, table=dict(columns=columns, rows=rows),
@@ -104,7 +105,7 @@ def execute(db, tool, p: Params, scope, *, parsed=None):
     if tool == "knowledge":
         if not p.query.strip():
             raise ValueError("请提供知识问题")
-        return qa._exec_knowledge(db,p.query,latest)
+        return qa._exec_knowledge(db,p.query,latest,scope)
     if day > latest and tool not in ("schedule","forecast"):
         raise ValueError(f"数据仅同步至 {latest}")
     if parsed is None:
@@ -122,7 +123,7 @@ def execute(db, tool, p: Params, scope, *, parsed=None):
     if tool == "metrics/query":
         if parsed["dimension"] in ("city","region","format"):
             return qa._exec_compare(db,shops,parsed,latest)
-        result = qa._exec_summary(db,shops,parsed,latest)
+        result = qa.store_summary(db, shops, parsed, latest, scope)
         if result.get("hit") and len(shops) == 1 and p.store_id == shops[0].id:
             result["facts"]["store_id"] = shops[0].id
         return result

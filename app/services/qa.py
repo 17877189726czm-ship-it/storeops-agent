@@ -7,18 +7,23 @@ import time
 import uuid
 from datetime import date, timedelta
 
-from sqlalchemy import select
+from sqlalchemy import case, func, select
 from sqlalchemy.orm import Session
 
+from .. import monitoring
+from ..auth import log_metadata
 from ..cache import cache
 from ..defaults import INGREDIENTS, METRIC_META
 from ..models import DailyMetric, DiagnosisRecord, InventoryItem, QaLog, Store
+from . import charts, dialogue, narrative
+from .narrative import supported as _supported_narrative
 from . import diagnosis as diag_service
 from . import knowledge as kb_service
 from . import scheduling as schedule_service
-from .llm import LLMGateway, llm_gateway
+from .llm import LLMGateway, LLMResult, extract_json, llm_gateway
 from .metrics import (
     compute_changes,
+    matches_threshold,
     derive_metrics,
     fmt_int,
     fmt_money,
@@ -36,132 +41,14 @@ from .nlu import (
     CHG_KEY_BY_METRIC,
     build_parse_prompt,
     merge_with_context,
-    normalize_llm_query,
+    validated_model_query,
     parse_with_rules,
     resolve_time_range,
 )
-from .llm import extract_json
-
-# 图表配色（与前端主题一致）
-PALETTE = ["#2E6BE6", "#F08A3C", "#12A594", "#8B5CF6", "#E5484D", "#EAB308"]
-UP_COLOR = "#E5484D"   # 中式习惯：上升为红
-DOWN_COLOR = "#0E9F6E"  # 下降为绿
-NEUTRAL_COLOR = "#64748B"
 
 BASE_METRICS = ["revenue", "orders", "traffic", "avg_ticket", "table_turnover", "waste_rate", "conversion_rate"]
 
 
-# =====================================================================
-# 图表构造
-# =====================================================================
-def _axis_style() -> dict:
-    return {
-        "axisLabel": {"color": "#64748B", "fontSize": 11},
-        "axisLine": {"lineStyle": {"color": "#E2E8F0"}},
-        "axisTick": {"show": False},
-        "splitLine": {"lineStyle": {"color": "#EEF2F7"}},
-    }
-
-
-def _line_option(title: str, x_labels: list[str], series: list[dict], y_names: tuple[str, str] | None = None, rotate: int = 0) -> dict:
-    """折线/柱状组合图：series 项为 {name, type, data, axis, color?, area?}。"""
-    has_second = any(s.get("axis", 0) == 1 for s in series)
-    x_axis = {
-        "type": "category", "data": x_labels, "boundaryGap": any(s.get("type") == "bar" for s in series),
-        "axisLabel": {"color": "#64748B", "fontSize": 11, "interval": 0, "rotate": rotate},
-        "axisLine": {"lineStyle": {"color": "#E2E8F0"}}, "axisTick": {"show": False},
-    }
-    y_axes: list[dict] = [{
-        "type": "value", "name": (y_names[0] if y_names else ""), "nameTextStyle": {"color": "#94A3B8", "fontSize": 11},
-        "axisLabel": {"color": "#64748B", "fontSize": 11}, "splitLine": {"lineStyle": {"color": "#EEF2F7"}},
-        "axisLine": {"show": False},
-    }]
-    if has_second:
-        y_axes.append({
-            "type": "value", "name": (y_names[1] if y_names and len(y_names) > 1 else ""),
-            "nameTextStyle": {"color": "#94A3B8", "fontSize": 11},
-            "axisLabel": {"color": "#64748B", "fontSize": 11}, "splitLine": {"show": False}, "axisLine": {"show": False},
-        })
-    option_series: list[dict] = []
-    for i, s in enumerate(series):
-        color = s.get("color") or PALETTE[i % len(PALETTE)]
-        item: dict = {"name": s["name"], "type": s.get("type", "line"), "data": s["data"], "yAxisIndex": s.get("axis", 0)}
-        if s.get("type") == "bar":
-            item["barMaxWidth"] = 26
-            item["itemStyle"] = {"color": color, "borderRadius": [4, 4, 0, 0]}
-        else:
-            item["smooth"] = True
-            item["symbol"] = "circle"
-            item["symbolSize"] = 5
-            item["lineStyle"] = {"width": 2.5, "color": color}
-            item["itemStyle"] = {"color": color}
-            if s.get("area"):
-                item["areaStyle"] = {"color": color, "opacity": 0.10}
-        option_series.append(item)
-    return {
-        "backgroundColor": "transparent",
-        "title": {"text": title, "left": 0, "top": 0, "textStyle": {"fontSize": 14, "fontWeight": 600, "color": "#0F172A"}},
-        "tooltip": {"trigger": "axis"},
-        "legend": {"top": 0, "right": 0, "icon": "roundRect", "itemWidth": 12, "itemHeight": 6, "textStyle": {"color": "#64748B", "fontSize": 11}},
-        "grid": {"left": 8, "right": 16, "top": 48, "bottom": 8, "containLabel": True},
-        "xAxis": x_axis,
-        "yAxis": y_axes,
-        "series": option_series,
-    }
-
-
-def _vertical_bar_option(title: str, categories: list[str], series: list[dict], y_name: str = "", rotate: int = 0) -> dict:
-    """分组柱状图（多指标同轴，如各区域对比）。series 项为 {name, data, color?}。"""
-    return {
-        "backgroundColor": "transparent",
-        "title": {"text": title, "left": 0, "top": 0, "textStyle": {"fontSize": 14, "fontWeight": 600, "color": "#0F172A"}},
-        "tooltip": {"trigger": "axis", "axisPointer": {"type": "shadow"}},
-        "legend": {"top": 0, "right": 0, "icon": "roundRect", "itemWidth": 12, "itemHeight": 6, "textStyle": {"color": "#64748B", "fontSize": 11}},
-        "grid": {"left": 8, "right": 16, "top": 48, "bottom": 8, "containLabel": True},
-        "xAxis": {
-            "type": "category", "data": categories,
-            "axisLabel": {"color": "#64748B", "fontSize": 11, "interval": 0, "rotate": rotate},
-            "axisLine": {"lineStyle": {"color": "#E2E8F0"}}, "axisTick": {"show": False},
-        },
-        "yAxis": {
-            "type": "value", "name": y_name, "nameTextStyle": {"color": "#94A3B8", "fontSize": 11},
-            "axisLabel": {"color": "#64748B", "fontSize": 11}, "splitLine": {"lineStyle": {"color": "#EEF2F7"}}, "axisLine": {"show": False},
-        },
-        "series": [
-            {
-                "name": s["name"], "type": "bar", "data": s["data"], "barMaxWidth": 28,
-                "itemStyle": {"color": s.get("color") or PALETTE[i % len(PALETTE)], "borderRadius": [4, 4, 0, 0]},
-            }
-            for i, s in enumerate(series)
-        ],
-    }
-
-
-def _horizontal_bar_option(title: str, names: list[str], values: list[float], colors: list[str] | None = None, unit: str = "") -> dict:
-    """横向条形图：用于门店排行与异动拆解（按传入顺序从上到下展示）。"""
-    data = []
-    for i, v in enumerate(values):
-        color = (colors[i] if colors and i < len(colors) else PALETTE[0])
-        data.append({"value": round(v, 2), "itemStyle": {"color": color, "borderRadius": [0, 4, 4, 0]}})
-    return {
-        "backgroundColor": "transparent",
-        "title": {"text": title, "left": 0, "top": 0, "textStyle": {"fontSize": 14, "fontWeight": 600, "color": "#0F172A"}},
-        "tooltip": {"trigger": "axis", "axisPointer": {"type": "shadow"}},
-        "grid": {"left": 8, "right": 48, "top": 44, "bottom": 8, "containLabel": True},
-        "xAxis": {
-            "type": "value", "name": unit, "nameTextStyle": {"color": "#94A3B8", "fontSize": 11},
-            "axisLabel": {"color": "#64748B", "fontSize": 11}, "splitLine": {"lineStyle": {"color": "#EEF2F7"}}, "axisLine": {"show": False},
-        },
-        "yAxis": {
-            "type": "category", "data": names, "inverse": True,
-            "axisLabel": {"color": "#334155", "fontSize": 11, "width": 150, "overflow": "truncate"},
-            "axisLine": {"lineStyle": {"color": "#E2E8F0"}}, "axisTick": {"show": False},
-        },
-        "series": [{"type": "bar", "data": data, "barMaxWidth": 20, "label": {"show": True, "position": "right", "color": "#475569", "fontSize": 11}}],
-    }
-
-
-# =====================================================================
 # 取数与聚合工具
 # =====================================================================
 def _acc() -> dict:
@@ -233,16 +120,15 @@ def _metric_label(metric: str) -> str:
     return METRIC_META.get(metric, {}).get("label", metric)
 
 
+def _condition_text(cond):
+    if not cond:
+        return ""
+    symbol = {"<=": "≤", ">=": "≥"}.get(cond["op"], cond["op"])
+    return f"（{_metric_label(cond['metric'])} {symbol} {cond['value']:g}）"
+
+
 def _metric_unit(metric: str) -> str:
     return METRIC_META.get(metric, {}).get("unit", "")
-
-
-def _chg_class(value: str) -> str:
-    if isinstance(value, str) and value.startswith("+"):
-        return "up"
-    if isinstance(value, str) and value.startswith("-"):
-        return "down"
-    return ""
 
 
 def _date_phrase(start: date, end: date, data_end: date) -> str:
@@ -288,7 +174,11 @@ def _resolve_store_mentions(db: Session, text: str, parsed: dict) -> str | None:
     norm = (text or "").lower().translate(str.maketrans("０１２３４５６７８９", "0123456789"))
     if parsed["filters"].get("store_ids"):
         return parsed["filters"]["store_ids"][0]
-    stores = list(db.scalars(select(Store)).all())
+    stmt = select(Store.id, Store.name)
+    # 简称至少四字。中英文查询先按前四字缩小候选，其他文字保留 Python 的 Unicode 大小写规则。
+    if re.fullmatch(r"[\x00-\x7f一-鿿，。？！、]+", norm):
+        stmt = stmt.where(func.instr(norm, func.lower(func.substr(Store.name, 1, 4))) > 0)
+    stores = db.execute(stmt).all()
     # 优先匹配完整店名，其次去掉“店”字
     for store in stores:
         if store.name.lower() in norm:
@@ -398,7 +288,7 @@ def _build_entities(
         # 单日：目标期取当日记录，基线取前 4 个同星期几日均值（每店加入一次，table_count 保持单日口径）
         for row in get_metrics_for_date(db, start, store_ids).values():
             add_row(row, "agg")
-        baseline_map, _base_dates = get_baseline_same_weekday(db, start, store_ids=store_ids)
+        baseline_map, _base_dates = get_baseline_same_weekday(db, start, store_ids=store_ids, store_map=store_map)
         for sid, snap in baseline_map.items():
             st = store_map.get(sid)
             if st is None:
@@ -436,7 +326,7 @@ def _rank_rows_by_metric(entities: list[dict], parsed: dict) -> tuple[list[dict]
     condition_metric = None
     if condition:
         condition_metric = condition["metric"]
-        filtered = [e for e in entities if _eval_numeric(e["metrics"].get(condition_metric), condition["op"], condition["value"])]
+        filtered = [e for e in entities if matches_threshold(e["metrics"].get(condition_metric), condition["op"], condition["value"])]
     rank_key: str
     if parsed.get("rank_by") == "change" or (condition_metric and condition_metric.endswith("_chg")):
         rank_key = CHG_KEY_BY_METRIC.get(primary, "revenue_chg")
@@ -454,22 +344,6 @@ def _rank_rows_by_metric(entities: list[dict], parsed: dict) -> tuple[list[dict]
 
     filtered.sort(key=key_func, reverse=not sort_asc)
     return filtered, {"rank_key": rank_key, "rank_label": _metric_label(rank_key), "condition_metric": condition_metric}
-
-
-def _eval_numeric(value, op: str, threshold) -> bool:
-    if value is None:
-        return False
-    if op == "<":
-        return value < threshold
-    if op == "<=":
-        return value <= threshold
-    if op == ">":
-        return value > threshold
-    if op == ">=":
-        return value >= threshold
-    if op == "between":
-        return threshold[0] <= value <= threshold[1]
-    return False
 
 
 def _table_columns_for_metrics(metrics: list[str], have_baseline: bool, first_col: tuple[str, str]) -> list[dict]:
@@ -496,6 +370,25 @@ def _row_for_metrics(entity: dict, metrics: list[str], have_baseline: bool, firs
     return row
 
 
+def _rank_candidates(db, stores, day, parsed):
+    """单日原值排名先选候选店，保留下一名检查并列。复杂条件仍按完整范围计算。"""
+    key = parsed["metrics"][0]
+    limit = parsed["limit"]
+    if (key not in ("revenue", "orders", "traffic") or parsed.get("condition")
+            or parsed.get("rank_by") != "value" or len(stores) <= limit + 1):
+        return stores
+    metric = getattr(DailyMetric, key)
+    order = metric.asc() if parsed["sort"] == "asc" else metric.desc()
+    rows = db.execute(select(DailyMetric.store_id, metric).where(
+        DailyMetric.biz_date == day, DailyMetric.store_id.in_([s.id for s in stores])
+    ).order_by(order, DailyMetric.store_id).limit(limit + 1)).all()
+    # 排名边界或内部并列时沿用原有稳定排序，避免改变并列门店的展示顺序。
+    if len(rows) <= limit or len({round(row[1], 2) for row in rows}) != len(rows):
+        return stores
+    selected = {row[0] for row in rows}
+    return [s for s in stores if s.id in selected]
+
+
 def _exec_rank(db: Session, stores: list[Store], parsed: dict, data_end: date) -> dict:
     start = date.fromisoformat(parsed["date_range"]["start"])
     end = date.fromisoformat(parsed["date_range"]["end"])
@@ -506,7 +399,10 @@ def _exec_rank(db: Session, stores: list[Store], parsed: dict, data_end: date) -
     if not stores:
         return {"answer_md": "当前筛选条件下没有可统计的门店，请调整区域/城市/店型或时间范围后重试。", "chart": None, "table": None, "citations": [], "suggestions": _default_suggestions(parsed, data_end), "hit": False, "footnotes": _footnotes(data_end), "facts": {}}
 
-    entities = _build_entities(db, stores, start, end, "store")
+    candidates = _rank_candidates(db, stores, start, parsed) if start == end else stores
+    entities = _build_entities(db, candidates, start, end, "store")
+    if candidates is not stores and (len(entities) != len(candidates) or not any(e["baseline"] for e in entities)):
+        entities = _build_entities(db, stores, start, end, "store")
     if start != end and parsed.get("rank_by") == "change":
         days = (end - start).days + 1
         if len(entities) != len(stores) or any(
@@ -525,7 +421,7 @@ def _exec_rank(db: Session, stores: list[Store], parsed: dict, data_end: date) -
             DiagnosisRecord.biz_date == start,
             DiagnosisRecord.store_id.in_([e["key"] for e in top]),
         )).all())
-        rank_sev = {"高": 3, "中": 2, "低": 1}
+        rank_sev = diag_service.SEVERITY_ORDER
         for r in recs:
             cur = diag_map.get(r.store_id)
             if cur is None or rank_sev.get(r.severity, 0) > rank_sev.get(cur["severity"], 0):
@@ -533,7 +429,7 @@ def _exec_rank(db: Session, stores: list[Store], parsed: dict, data_end: date) -
 
     if not top:
         cond = parsed.get("condition")
-        cond_text = f"（{_metric_label(cond['metric'])} {'≤' if cond['op'] in ('<=', '<') else '≥'} {cond['value']:g}）" if cond else ""
+        cond_text = _condition_text(cond)
         answer = f"**{time_label}** 在「{_filter_desc(parsed['filters'], len(stores))}」范围内，没有门店满足筛选条件{cond_text}。共扫描 {len(stores)} 家门店、命中 {len(ranked)} 家。"
         return {"answer_md": answer, "chart": None, "table": None, "citations": [], "suggestions": _default_suggestions(parsed, data_end), "hit": False, "footnotes": _footnotes(data_end), "facts": {}}
 
@@ -556,15 +452,15 @@ def _exec_rank(db: Session, stores: list[Store], parsed: dict, data_end: date) -
     names = [e["label"] for e in top]
     if rank_key.endswith("_chg"):
         values = [e["metrics"].get(rank_key) or 0 for e in top]
-        colors = [UP_COLOR if v > 0 else (DOWN_COLOR if v < 0 else NEUTRAL_COLOR) for v in values]
+        colors = charts.change_colors(values)
         unit = "%"
         chart_title = f"{time_label}{_metric_label(rank_key)}（{'升序' if parsed['sort'] == 'asc' else '降序'} TOP{len(top)}）"
     else:
         values = [e["metrics"].get(primary) or 0 for e in top]
-        colors = [PALETTE[0]] * len(top)
+        colors = [charts.PALETTE[0]] * len(top)
         unit = _metric_unit(primary)
         chart_title = f"{time_label}{_metric_label(primary)}（{'最低' if parsed['sort'] == 'asc' else '最高'} {len(top)} 家门店）"
-    chart = _horizontal_bar_option(chart_title, names, values, colors, unit)
+    chart = charts.horizontal_bar_option(chart_title, names, values, colors, unit)
 
     # 文字解读
     scope_desc = _filter_desc(parsed["filters"], len(stores))
@@ -654,7 +550,7 @@ def _exec_compare(db: Session, stores: list[Store], parsed: dict, data_end: date
 
     if not ranked:
         cond = parsed.get("condition")
-        cond_text = f"（{_metric_label(cond['metric'])} 阈值 {cond['value']:g}）" if cond else ""
+        cond_text = _condition_text(cond)
         return {"answer_md": f"{time_label}「{_filter_desc(parsed['filters'], len(stores))}」按{dim_label}对比：没有分组满足条件{cond_text}。", "chart": None, "table": None, "citations": [], "suggestions": _default_suggestions(parsed, data_end), "hit": False, "footnotes": _footnotes(data_end), "facts": {}}
 
     have_baseline = any(e["baseline"] for e in ranked)
@@ -664,15 +560,15 @@ def _exec_compare(db: Session, stores: list[Store], parsed: dict, data_end: date
     if show_change:
         chg_key = CHG_KEY_BY_METRIC.get(primary, "revenue_chg")
         values = [round(e["metrics"].get(chg_key) or 0, 1) for e in ranked]
-        chart = _vertical_bar_option(
+        chart = charts.vertical_bar_option(
             f"{time_label}{dim_label}{_metric_label(primary)}变化（对比基线）", cats,
-            [{"name": _metric_label(chg_key) + "(%)", "data": values, "color": PALETTE[1]}], "%",
+            [{"name": _metric_label(chg_key) + "(%)", "data": values, "color": charts.PALETTE[1]}], "%",
             rotate=30 if len(cats) > 8 else 0,
         )
     else:
-        chart = _vertical_bar_option(
+        chart = charts.vertical_bar_option(
             f"{time_label}各{dim_label}{_metric_label(primary)}对比", cats,
-            [{"name": _metric_label(primary), "data": [round(e["metrics"].get(primary) or 0, 1) for e in ranked], "color": PALETTE[0]}],
+            [{"name": _metric_label(primary), "data": [round(e["metrics"].get(primary) or 0, 1) for e in ranked], "color": charts.PALETTE[0]}],
             _metric_unit(primary), rotate=30 if len(cats) > 8 else 0,
         )
 
@@ -772,10 +668,10 @@ def _exec_trend(db: Session, stores: list[Store], parsed: dict, data_end: date) 
         data = [round((item["snap"] or {}).get(m) or 0, 2) for item in daily]
         series.append({
             "name": f"{_metric_label(m)}({_metric_unit(m)})", "type": "line", "data": data, "axis": axis,
-            "color": PALETTE[i % len(PALETTE)], "area": i == 0,
+            "color": charts.PALETTE[i % len(charts.PALETTE)], "area": i == 0,
         })
     y_names = (_metric_unit(primary), _metric_unit(metrics[1]) if len(metrics) > 1 else "")
-    chart = _line_option(f"{time_label}{_metric_label(primary)}走势", x_labels, series, y_names)
+    chart = charts.line_option(f"{time_label}{_metric_label(primary)}走势", x_labels, series, y_names)
 
     columns = [{"key": "date", "label": "日期"}, {"key": "weekday", "label": "星期"}]
     for m in metrics:
@@ -850,14 +746,15 @@ def _exec_summary(db: Session, stores: list[Store], parsed: dict, data_end: date
     if not stores:
         return {"answer_md": "当前筛选条件下没有可统计的门店，请调整查询范围后重试。", "chart": None, "table": None, "citations": [], "suggestions": _default_suggestions(parsed, data_end), "hit": False, "footnotes": _footnotes(data_end), "facts": {}}
 
-    store_ids = [s.id for s in stores]
+    store_map = {s.id: s for s in stores}
+    store_ids = list(store_map)
     single_day = start == end
     if single_day:
         rows = list(get_metrics_for_date(db, start, store_ids).values())
-        baseline_map, base_dates = get_baseline_same_weekday(db, start, store_ids=store_ids)
+        baseline_map, base_dates = get_baseline_same_weekday(db, start, store_ids=store_ids, store_map=store_map)
         target_acc = _acc()
         for r in rows:
-            st = next(s for s in stores if s.id == r.store_id)
+            st = store_map[r.store_id]
             _acc_add_row(target_acc, r, st.table_count)
         base_acc = _acc()
         for snap in baseline_map.values():
@@ -868,13 +765,13 @@ def _exec_summary(db: Session, stores: list[Store], parsed: dict, data_end: date
         rows = _fetch_period_rows(db, start, end, store_ids)
         target_acc = _acc()
         for r in rows:
-            st = next(s for s in stores if s.id == r.store_id)
+            st = store_map[r.store_id]
             _acc_add_row(target_acc, r, st.table_count)
         prev_start, prev_end = get_prev_period(start, end)
         prev_rows = _fetch_period_rows(db, prev_start, prev_end, store_ids)
         base_acc = _acc()
         for r in prev_rows:
-            st = next(s for s in stores if s.id == r.store_id)
+            st = store_map[r.store_id]
             _acc_add_row(base_acc, r, st.table_count)
         target_snap = _acc_snapshot(target_acc)
         base_snap = _acc_snapshot(base_acc)
@@ -912,8 +809,8 @@ def _exec_summary(db: Session, stores: list[Store], parsed: dict, data_end: date
         if base_snap and any(v is not None for _, v in change_items):
             names = [n for n, _ in change_items]
             values = [v or 0 for _, v in change_items]
-            colors = [UP_COLOR if v > 0 else (DOWN_COLOR if v < 0 else NEUTRAL_COLOR) for v in values]
-            chart = _horizontal_bar_option(f"{time_label}{title_store}关键指标较{baseline_label}", names, values, colors, "% / pp")
+            colors = charts.change_colors(values)
+            chart = charts.horizontal_bar_option(f"{time_label}{title_store}关键指标较{baseline_label}", names, values, colors, "% / pp")
     if chart is None:
         trend_start = (end - timedelta(days=13)) if single_day else start
         trend_rows = _fetch_period_rows(db, trend_start, end, store_ids)
@@ -928,12 +825,12 @@ def _exec_summary(db: Session, stores: list[Store], parsed: dict, data_end: date
         x = [k[5:] for k in buckets]
         rev_data = [round(v["rev"], 0) for v in buckets.values()]
         tra_data = [v["tra"] for v in buckets.values()]
-        chart = _line_option(
+        chart = charts.line_option(
             f"{title_store}近{(end - trend_start).days + 1}天营业额与客流",
             x,
             [
-                {"name": "营业额(元)", "type": "bar", "data": rev_data, "axis": 0, "color": PALETTE[0]},
-                {"name": "客流(人)", "type": "line", "data": tra_data, "axis": 1, "color": PALETTE[1]},
+                {"name": "营业额(元)", "type": "bar", "data": rev_data, "axis": 0, "color": charts.PALETTE[0]},
+                {"name": "客流(人)", "type": "line", "data": tra_data, "axis": 1, "color": charts.PALETTE[1]},
             ],
             ("营业额(元)", "客流(人)"),
         )
@@ -1030,8 +927,8 @@ def _change_chart(title: str, changes: dict) -> dict:
     ]
     names = [n for n, _ in items]
     values = [v or 0 for _, v in items]
-    colors = [UP_COLOR if v > 0 else (DOWN_COLOR if v < 0 else NEUTRAL_COLOR) for v in values]
-    return _horizontal_bar_option(title, names, values, colors, "% / pp")
+    colors = charts.change_colors(values)
+    return charts.horizontal_bar_option(title, names, values, colors, "% / pp")
 
 
 def _ranked_diagnosis(db: Session, stores: list[Store], parsed: dict, data_end: date) -> dict:
@@ -1136,9 +1033,9 @@ def _exec_diagnose(db: Session, stores: list[Store], parsed: dict, data_end: dat
         ], "rows": rows}
     else:
         table = None
-    chart = _vertical_bar_option(
+    chart = charts.vertical_bar_option(
         f"{time_label}异常诊断主因分布（门店主因条数）", [r["rule_name"] for r in summary["by_rule"]],
-        [{"name": "命中条数", "data": [r["count"] for r in summary["by_rule"]], "color": PALETTE[0]}], "条",
+        [{"name": "命中条数", "data": [r["count"] for r in summary["by_rule"]], "color": charts.PALETTE[0]}], "条",
     ) if summary["by_rule"] else None
     answer_md = "\n".join(lines)
     sample_store = stores[0] if stores else None
@@ -1243,11 +1140,11 @@ def _exec_schedule(db: Session, stores: list[Store], parsed: dict, data_end: dat
     x_labels = [h["label"] for h in data["hourly"]]
     series = [
         {"name": "预测订单(单/时)", "type": "bar", "data": [h["orders"] for h in data["hourly"]], "axis": 0, "color": "#CBD5E1"},
-        {"name": "需求人手(人)", "type": "line", "data": [h["need"] for h in data["hourly"]], "axis": 1, "color": PALETTE[4]},
-        {"name": "当前在岗(人)", "type": "line", "data": [h["current_staff"] for h in data["hourly"]], "axis": 1, "color": PALETTE[2]},
-        {"name": "建议在岗(人)", "type": "line", "data": [h["suggested_staff"] for h in data["hourly"]], "axis": 1, "color": PALETTE[0]},
+        {"name": "需求人手(人)", "type": "line", "data": [h["need"] for h in data["hourly"]], "axis": 1, "color": charts.PALETTE[4]},
+        {"name": "当前在岗(人)", "type": "line", "data": [h["current_staff"] for h in data["hourly"]], "axis": 1, "color": charts.PALETTE[2]},
+        {"name": "建议在岗(人)", "type": "line", "data": [h["suggested_staff"] for h in data["hourly"]], "axis": 1, "color": charts.PALETTE[0]},
     ]
-    chart = _line_option(f"{store.name}·{d.month}月{d.day}日分时客流与排班曲线", x_labels, series, ("订单(单)", "人数(人)"))
+    chart = charts.line_option(f"{store.name}·{d.month}月{d.day}日分时客流与排班曲线", x_labels, series, ("订单(单)", "人数(人)"))
 
     columns = [
         {"key": "name", "label": "班次"}, {"key": "time", "label": "时段"}, {"key": "current", "label": "当前在岗"},
@@ -1267,38 +1164,75 @@ def _exec_schedule(db: Session, stores: list[Store], parsed: dict, data_end: dat
     return {"answer_md": answer_md, "chart": chart, "table": {"columns": columns, "rows": rows}, "citations": [], "suggestions": suggestions, "hit": True, "footnotes": _footnotes(data_end), "facts": facts}
 
 
-def _exec_knowledge(db: Session, query: str, data_end: date) -> dict:
-    docs = kb_service.search_docs(db, query, top_k=3)
+def _exec_knowledge(db: Session, query: str, data_end: date, scope=None) -> dict:
+    docs = kb_service.search_docs(db, query, top_k=3, scope=scope)
     if not docs:
-        return {"answer_md": "知识库中暂未检索到与该问题相关的口径或规范。可以换个说法，或前往「知识库」浏览全部文档。", "chart": None, "table": None, "citations": [], "suggestions": [{"label": "浏览知识库", "type": "nav", "value": "knowledge"}], "hit": False, "footnotes": ["知识库来源：集团运营中心 / 市场部 / 人力资源部 / 供应链中心"], "facts": {}}
+        return {"answer_md": "知识库中暂未检索到与该问题相关的口径或规范。可以换个说法，或前往「知识库」浏览全部文档。", "chart": None, "table": None, "citations": [], "suggestions": [{"label": "浏览知识库", "type": "nav", "value": "knowledge"}], "hit": False, "footnotes": ["检索范围：当前已发布的经营知识库"], "facts": {}}
     lines = ["根据集团知识库检索结果：", ""]
     citations = []
     for i, doc in enumerate(docs, start=1):
-        lines.append(f"**{i}. 《{doc['title']}》**（{doc['doc_type']} · {doc['source']}）")
+        lines.append(f"**{i}. 《{doc['title']}》**（{doc['doc_type']} · {doc['source']} · V{doc.get('version',1)}）")
         lines.append("")
         lines.append(doc["snippet"])
         lines.append("")
-        citations.append({"index": i, "id": doc["id"], "title": doc["title"], "doc_type": doc["doc_type"], "source": doc["source"], "snippet": doc["snippet"], **{k:doc[k] for k in ("chunk_id","score","bm25","cosine","retrieval") if k in doc}})
+        citations.append({"index": i, "id": doc["id"], "title": doc["title"], "doc_type": doc["doc_type"], "source": doc["source"], "snippet": doc["snippet"], **{k:doc[k] for k in ("chunk_id","score","bm25","cosine","retrieval","version","scope_type","scope_value") if k in doc}})
     lines.append("> 以上内容来自本地知识库分段检索，完整条文可在「知识库」页查看。")
     suggestions = [
         {"label": "查看全部指标口径", "type": "nav", "value": "knowledge"},
         {"label": "昨天经营情况怎么样", "type": "ask", "query": "昨天经营情况怎么样"},
     ]
-    return {"answer_md": "\n".join(lines), "chart": None, "table": None, "citations": citations, "suggestions": suggestions, "hit": True, "footnotes": ["知识库来源：集团运营中心 / 市场部 / 人力资源部 / 供应链中心，检索方式：关键词与段落相关度排序。"], "facts": {}}
+    return {"answer_md": "\n".join(lines), "chart": None, "table": None, "citations": citations, "suggestions": suggestions, "hit": True, "footnotes": ["知识库来源以各条引用为准，检索方式：关键词与段落相关度排序。"], "facts": {}}
 
 
 # =====================================================================
 # 主入口
 # =====================================================================
-def _scope_label(scope: dict) -> str:
-    if scope.get("type") == "store":
-        return scope.get("value", "")
-    if scope.get("type") == "region":
-        return scope.get("value", "")
-    return "全国"
+_INTERPRET_STORE = re.compile(
+    r"(?:请|帮我|请帮我)?(?:结合(?:历史|同星期)?基线)?(?:分析|解读|点评)(?:一下)?"
+    r"(?:本店|我店|咱店)?(?:昨天|昨日|前天|昨儿)(?:本店|我店|咱店)?的?"
+    r"(?:营业额|营收|销售额|客流量?|订单量|订单数|客单价)(?:的)?(?:变化|表现|情况)?[？?。]?"
+)
 
 
-def ask(
+_DIRECT_STORE_QUERY = re.compile(
+    r"(?:请|帮我|请帮我)?(?:查询|查一下|看看|查)?(?:本店|我店|咱店)?"
+    r"(?:昨天|昨日|昨儿|前天|今天|今日)?(?:本店|我店|咱店)?的?"
+    r"(?:营业额|营收|销售额|客流量?|订单量|订单数|客单价|翻台率|损耗率|转化率|"
+    r"卖了多少钱|来了多少人|出了多少单|每单平均多少钱)"
+    r"(?:是多少|多少|是多少元|有多少|呢)?[？?。]?"
+)
+
+
+def store_summary(db, stores, parsed, latest, scope, timings=None):
+    """权限收窄后只缓存单店历史日报。同步和诊断刷新时共同失效。"""
+    period = parsed["date_range"]
+    if (scope.get("type") != "store" or len(stores) != 1 or stores[0].id != scope["value"]
+            or period["start"] != period["end"] or period["end"] >= date.today().isoformat()
+            or period["end"] > latest.isoformat() or db.new or db.dirty or db.deleted):
+        return _exec_summary(db, stores, parsed, latest)
+    shop = stores[0]
+    key = cache.aggregate_key("diag:", "daily-summary-v1", shop.id, shop.name, shop.manager_name,
+                              shop.region, shop.city, shop.store_format, shop.table_count,
+                              latest.isoformat(), period, parsed["dimension"], parsed["metrics"], parsed["filters"])
+    loaded = False
+
+    def load():
+        nonlocal loaded
+        loaded = True
+        return _exec_summary(db, stores, parsed, latest)
+
+    result = cache.remember(key, load, 30)
+    if timings is not None:
+        timings["summary_cache"] = "miss" if loaded else "hit"
+    return result
+
+
+def ask(db, **kwargs) -> dict:
+    """非流式调用只返回最终结果。"""
+    return next(event for event in ask_steps(db, **kwargs) if "log_id" in event)
+
+
+def ask_steps(
     db: Session,
     *,
     query: str,
@@ -1306,7 +1240,8 @@ def ask(
     role: str = "ops",
     scope: dict | None = None,
     gateway: LLMGateway | None = None,
-) -> dict:
+    stream: bool = False,
+):
     """问数主流程。
 
     Args:
@@ -1321,6 +1256,7 @@ def ask(
         包含 answer_md / chart / table / parsed / mode 等字段的响应字典
     """
     started = time.perf_counter()
+    timings = dict(parse_ms=0, parse_calls=0, narrative_ms=0, summary_cache="bypass")
     gateway = gateway or llm_gateway
     session_id = session_id or uuid.uuid4().hex[:16]
     scope = scope or {"type": "group", "value": ""}
@@ -1337,7 +1273,7 @@ def ask(
     last_parsed = state.get("last_parsed") if state.get("scope") == scope and state.get("role") == role else None
 
     # 1) 规则解析（始终执行：用于兜底与显式信号判断）
-    problem = ""
+    problem = dialogue.MISSING_CONTEXT if cache.degraded and not last_parsed and dialogue.needs_context(query) else ""
     try:
         rule_parsed, explicit = parse_with_rules(query, data_end, today=today)
     except ValueError:
@@ -1345,6 +1281,10 @@ def ask(
         rule_parsed, explicit = parse_with_rules("", data_end, today=today)
     store_hit = _resolve_store_mentions(db, query, rule_parsed)
     if store_hit:
+        if scope["type"] == "store" and store_hit != scope["value"]:
+            raise PermissionError("店长仅可查询本店")
+        if scope["type"] == "region" and store_hit not in {s.id for s in get_store_scope(db, region=scope["value"])}:
+            raise PermissionError("门店不存在或超出可用范围")
         explicit["filters"] = True
         explicit["dimension"] = True
         if rule_parsed["intent"] == "metric_query":
@@ -1352,6 +1292,9 @@ def ask(
         if rule_parsed["intent"] == "metric_query" and rule_parsed["dimension"] == "store":
             rule_parsed["limit"] = 1
 
+    problem = problem or dialogue.unsupported_metric(query)
+    if not problem and dialogue.FUTURE.search(query) and rule_parsed["intent"] not in ("schedule", "knowledge"):
+        problem = "未来营业日没有实际经营数据。可查询已同步的营业额或明天的排班建议。"
     business = explicit["metrics"] or store_hit or re.search(
         r"经营|生意|业绩|门店|本店|哪家店|哪些店|店型|商场店|街边店|下滑|降幅|异常|诊断|排班|备货|库存|"
         r"采购|食材|排几个人|人手|用工|巡店|营销|优惠|折扣|促销|会员|食品|卫生|复盘|损耗|订货|进货|缺人|高峰", query
@@ -1372,31 +1315,35 @@ def ask(
     # 2) 大模型结构化解析（Dify 优先，其次通义千问）；知识类问题直接走规则
     parse_mode = "rule"
     chosen: dict | None = None
-    if not problem and not ranked_diag and not stock_query and gateway.active_provider != "rule" and rule_parsed["intent"] != "knowledge":
+    direct = bool(scope.get("type") == "store" and explicit["metrics"]
+                  and rule_parsed["intent"] == "metric_query" and not rule_parsed["condition"]
+                  and _DIRECT_STORE_QUERY.fullmatch("".join(query.split())))
+    brief = bool(scope.get("type") == "store" and explicit["metrics"] and explicit["time"]
+                 and rule_parsed["intent"] == "metric_query" and not rule_parsed["condition"]
+                 and _INTERPRET_STORE.fullmatch("".join(query.split())))
+    timings["route"] = "store_brief" if brief else "direct" if direct else "standard"
+    timings["first_text_ms"] = None
+    fallback = None
+    if not (direct or brief) and not problem and not ranked_diag and not stock_query and gateway.active_provider != "rule" and rule_parsed["intent"] != "knowledge":
         system, user = build_parse_prompt(query, data_end, today, {"last_parsed": last_parsed})
-        from .nlu import QueryOutput
         for attempt in range(2):
             prompt = system if not attempt else system + "\n上次结构无效，请重新生成完整 JSON，严格遵守字段类型及日期范围。"
+            tick = time.perf_counter()
+            timings["parse_calls"] += 1
             result = gateway.generate_json("qa_parse", prompt, user, context=json.dumps({"last_parsed": last_parsed}, ensure_ascii=False))
+            timings["parse_ms"] += round((time.perf_counter()-tick)*1000, 2)
             if result is None:
                 break
-            try:
-                candidate = extract_json(result.text)
-                if not candidate:
-                    continue
-                for field in ("dimension", "filters", "condition", "sort", "rank_by", "limit"):
-                    candidate.setdefault(field, rule_parsed[field])
-                raw = QueryOutput.model_validate(candidate).model_dump()
-                if any(ids and set(ids) != set(raw["filters"][k]) for k, ids in rule_parsed["filters"].items()):
-                    continue
-            except ValueError:
-                continue
-            llm_q = normalize_llm_query(raw, data_end, query)
+            llm_q = validated_model_query(
+                extract_json(result.text), rule_parsed, explicit, data_end, query,
+            )
             if llm_q is not None:
                 chosen = merge_with_context(llm_q, explicit, last_parsed, query)
                 parse_mode = result.provider
                 break
     if chosen is None:
+        if timings["parse_calls"]:
+            fallback = "parse_unavailable" if result is None else "invalid_parse"
         chosen = merge_with_context(rule_parsed, explicit, last_parsed, query)
         parse_mode = "rule"
 
@@ -1428,9 +1375,9 @@ def ask(
     stores, scope_note = _effective_stores(db, scope, chosen)
 
     # 5) 执行
+    lookup_start = time.perf_counter()
     intent = chosen["intent"]
     narrative_mode = "rule"
-    facts: dict = {}
     if problem:
         res = {"answer_md": problem, "hit": False}
     elif intent not in ("knowledge", "schedule") and chosen["date_range"]["end"] > data_end.isoformat():
@@ -1438,7 +1385,7 @@ def ask(
     elif intent == "inventory":
         res = _exec_stock(db,stores,query,chosen,explicit["time"])
     elif intent == "knowledge":
-        res = _exec_knowledge(db, query, data_end)
+        res = _exec_knowledge(db, query, data_end, scope)
     elif intent == "schedule":
         res = _exec_schedule(db, stores, chosen, data_end, query)
     elif ranked_diag:
@@ -1454,27 +1401,38 @@ def ask(
     elif intent == "metric_trend":
         res = _exec_trend(db, stores, chosen, data_end)
     else:
-        res = _exec_summary(db, stores, chosen, data_end)
+        res = store_summary(db, stores, chosen, data_end, scope, timings) if direct or brief else _exec_summary(db, stores, chosen, data_end)
+    timings["lookup_ms"] = round((time.perf_counter()-lookup_start)*1000, 2)
+    timings["data_ready_ms"] = round((time.perf_counter()-started)*1000, 2)
     answer_md = res["answer_md"]
     facts = res.pop("facts", {})
 
-    # 6) 可选：大模型基于事实润色解读（仅非知识类且有事实数据时）
-    if not ranked_diag and gateway.active_provider != "rule" and intent != "knowledge" and res.get("hit") and facts:
-        system = (
-            "你是连锁餐饮集团的门店经营分析助手。请把【分析草稿】改写为简洁、专业、结论先行的中文解读："
-            "可优化结构与措辞，但必须保留草稿中的全部门店名、数字、时间与口径，不得编造草稿和事实数据中没有的信息。"
-            "口径用语必须与草稿一致：草稿说“较同星期基线/较基线/变化”就保留该说法，不得改写成“同比”“环比”“较上周同日”；"
-            "只有草稿本身是两段等长周期的对比时才可用“环比上期”。"
-            "使用 Markdown（加粗、列表），不超过 350 字。"
-        )
-        user = "【分析草稿】\n" + answer_md + "\n\n【事实数据（JSON）】\n" + json.dumps(facts, ensure_ascii=False, default=str)
-        result = gateway.generate_text("qa_narrative", system, user, context=json.dumps(facts, ensure_ascii=False, default=str))
-        if result and result.text:
-            answer_md = result.text
-            narrative_mode = result.provider
-
     if role == "manager" and not scope_note and re.search(r"全国|全集团|全部门店|所有门店", query):
         scope_note = "当前为店长视角，仅可查看本门店数据。"
+    # 6) 可选：大模型基于事实润色解读（仅非知识类且有事实数据时）
+    if not fallback and not direct and not ranked_diag and gateway.active_provider != "rule" and intent != "knowledge" and res.get("hit") and facts:
+        brief_prompt = None
+        if brief:
+            label = _metric_label(chosen["metrics"][0])
+            brief_prompt = narrative.store_prompt(stores[0].name, chosen["date_range"]["start"], label, res["table"]["rows"])
+        result = yield from narrative.interpret(
+            gateway, answer_md, facts, scope_note, brief_prompt, stream=stream, timings=timings, started=started,
+        )
+        if not result:
+            fallback = "narrative_unavailable"
+        elif not _supported_narrative(result.text, answer_md, brief):
+            fallback = "invalid_narrative"
+        else:
+            if isinstance(result, LLMResult) and result.node_ms:
+                timings["dify_node_ms"] = result.node_ms
+            answer_md = brief_prompt[0] + "\n\n" + result.text if brief_prompt else result.text
+            narrative_mode = result.provider
+
+    if fallback and res.get("hit"):
+        timings["fallback"] = fallback
+        notice = ("智能解读未通过数据核对，以下为本地查询结果。" if fallback.startswith("invalid")
+                  else "智能解读暂时不可用，以下为本地查询结果。")
+        answer_md = f"> {notice}\n\n{answer_md}"
     if scope_note:
         answer_md = f"> {scope_note}\n\n" + answer_md
 
@@ -1483,7 +1441,7 @@ def ask(
     # 7) 日志与上下文
     log = QaLog(
         session_id=session_id, role=role, query=query, intent=intent,
-        parsed_json=json.dumps(chosen, ensure_ascii=False), answer=answer_md[:4000],
+        parsed_json=json.dumps(log_metadata(db, chosen), ensure_ascii=False), answer=answer_md[:4000],
         mode=parse_mode, narrative_mode=narrative_mode, hit=bool(res.get("hit")), latency_ms=latency_ms,
     )
     db.add(log)
@@ -1493,12 +1451,15 @@ def ask(
     if res.get("hit"):
         cache.set_json(
             f"qa:session:{session_id}",
-            {"last_parsed": chosen, "role": role, "scope": scope, "updated_at": time.strftime("%Y-%m-%d %H:%M:%S")},
+            {"last_parsed": chosen, "role": role, "scope": scope, "latest": str(data_end),
+             "updated_at": time.strftime("%Y-%m-%d %H:%M:%S")},
             ttl=3600,
         )
-    cache.invalidate_prefix("overview:")
+    cache.invalidate_prefix("qa-stats:")
+    monitoring.finish_qa(log.id, fallback, timings=timings)
 
-    return {
+    yield {
+        "timings": timings,
         "log_id": log.id,
         "session_id": session_id,
         "mode": parse_mode,
@@ -1532,24 +1493,28 @@ def submit_feedback(db: Session, log_id: int, feedback: str) -> dict | None:
         return None
     log.feedback = feedback if feedback in ("up", "down") else None
     db.commit()
-    cache.invalidate_prefix("overview:")
+    cache.invalidate_prefix("qa-stats:")
     return {"log_id": log.id, "feedback": log.feedback}
 
 
 def qa_stats(db: Session) -> dict:
     """问数运行统计：总次数、命中率、好评率、平均耗时。"""
-    logs = list(db.scalars(select(QaLog)).all())
-    total = len(logs)
-    scored = [log for log in logs if log.mode != "chatflow"]
-    hits = sum(1 for l in scored if l.hit)
-    up = sum(1 for l in logs if l.feedback == "up")
-    down = sum(1 for l in logs if l.feedback == "down")
-    avg_latency = round(sum(l.latency_ms for l in logs) / total, 1) if total else 0.0
+    # 只取一行聚合结果，不加载问题、正文及解析 JSON。
+    scored = QaLog.mode != "chatflow"
+    total, samples, hits, up, down, latency = db.execute(select(
+        func.count(QaLog.id),
+        func.count(case((scored, 1))),
+        func.count(case((scored & QaLog.hit.is_(True), 1))),
+        func.count(case((QaLog.feedback == "up", 1))),
+        func.count(case((QaLog.feedback == "down", 1))),
+        func.sum(QaLog.latency_ms),
+    )).one()
+    avg_latency = round(float(latency) / total, 1) if total else 0.0
     return {
         "total": total,
         "hits": hits,
-        "hit_samples": len(scored),
-        "hit_rate": round(hits / len(scored) * 100, 1) if scored else 0.0,
+        "hit_samples": samples,
+        "hit_rate": round(hits / samples * 100, 1) if samples else 0.0,
         "up": up,
         "down": down,
         "satisfaction": round(up / (up + down) * 100, 1) if (up + down) else None,

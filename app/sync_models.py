@@ -23,6 +23,13 @@ class Task(Base):
     error_message = Column(Text, default="")
 
 
+class SyncPlan(Base):
+    __tablename__ = "sync_plans"
+    source = Column(String(16), primary_key=True)
+    minutes = Column(Integer, nullable=False)
+    active = Column(Integer, nullable=False)
+
+
 class Checkpoint(Base):
     __tablename__ = "sync_checkpoints"
     source = Column(String(16), primary_key=True)

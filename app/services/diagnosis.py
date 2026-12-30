@@ -5,13 +5,15 @@ import json
 import uuid
 from datetime import date, timedelta
 
+from fastapi import HTTPException
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from ..cache import cache
-from ..models import DailyMetric, DiagnosisArchive, DiagnosisRecord, DiagnosisRule, Store
+from ..models import DailyMetric, DiagnosisArchive, DiagnosisRecord, DiagnosisRule, Store, StoreFollowup
 from .metrics import (
     compute_changes,
+    matches_threshold,
     derive_metrics,
     get_baseline_same_weekday,
     get_latest_date,
@@ -49,22 +51,6 @@ def validate_condition(cond: dict) -> None:
             raise ValueError(f"{metric} 的阈值必须是数字")
 
 
-def _compare(value: float | None, op: str, threshold) -> bool:
-    if value is None:
-        return False
-    if op == "<":
-        return value < threshold
-    if op == "<=":
-        return value <= threshold
-    if op == ">":
-        return value > threshold
-    if op == ">=":
-        return value >= threshold
-    if op == "between":
-        return threshold[0] <= value <= threshold[1]
-    return False
-
-
 def eval_condition(cond: dict, values: dict) -> bool:
     """评估条件（all 语义）：所有子条件均满足才命中。"""
     if not cond or not isinstance(cond.get("all"), list):
@@ -72,7 +58,7 @@ def eval_condition(cond: dict, values: dict) -> bool:
     for item in cond["all"]:
         if item.get("metric") not in values:
             return False
-        if not _compare(values[item["metric"]], item["op"], item["value"]):
+        if not matches_threshold(values[item["metric"]], item["op"], item["value"]):
             return False
     return True
 
@@ -194,6 +180,9 @@ def run_diagnosis(
     old_records = db.scalars(
         select(DiagnosisRecord).where(DiagnosisRecord.biz_date == biz_date, DiagnosisRecord.store_id.in_(store_ids))
     ).all()
+    executed = set(db.execute(select(StoreFollowup.store_id, StoreFollowup.subject).where(
+        StoreFollowup.store_id.in_(store_ids), StoreFollowup.day == biz_date,
+        StoreFollowup.kind == "diagnosis")).all())
     remaining = {(r.store_id, r.rule_code): r for r in old_records}
 
     by_rule: dict[str, dict] = {}
@@ -223,6 +212,8 @@ def run_diagnosis(
             if rec is None:
                 rec = DiagnosisRecord(store_id=sid, biz_date=biz_date, rule_code=m["rule_code"])
                 db.add(rec)
+            if (sid, m["rule_code"]) in executed:
+                rec.status = "已执行"
             rec.run_id = run_id
             rec.evidence_json = evidence
             rec.rule_name = m["rule_name"]
@@ -440,9 +431,11 @@ def _build_summary(db, biz_date, region, store_id, store_ids):
 
 def set_adoption(db: Session, record_id: int, adopted: bool) -> dict | None:
     """标记诊断建议是否被店长/运营采纳（采纳率用于迭代评估）。"""
-    rec = db.get(DiagnosisRecord, record_id)
+    rec = db.get(DiagnosisRecord, record_id, with_for_update=True)
     if rec is None:
         return None
+    if rec.status == "已执行":
+        raise HTTPException(409, "已有执行记录，不能改为采纳或忽略")
     rec.adopted = adopted
     rec.status = "已采纳" if adopted else "已忽略"
     db.commit()

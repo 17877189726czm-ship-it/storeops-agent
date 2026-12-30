@@ -32,3 +32,8 @@ acceptance_15i_*.md
 *.pem
 *.key
 *.pfx
+
+# Local development notes and skills
+/expert-lens/
+/PHASE*.md
+/docs/development/
