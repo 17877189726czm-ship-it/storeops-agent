@@ -8,6 +8,21 @@
 
 ## 智能体实测
 
+### 收了 144.79 美元，为什么只剩 124.82？
+
+店长追问「扣除退款后呢？」时，系统沿用原支付日，只扣已完成的退款。Square 沙箱里，第一笔全额退款 **15.98** 美元已完成，另一笔 **3.99** 美元仍在处理，净收款暂为 **128.81** 美元。第二笔完成后，净收款更新为 **124.82** 美元。
+
+| 验证环境 | 实际核对内容 | 结果 |
+| --- | --- | --- |
+| Square 官方沙箱 | 6 笔订单、6 笔支付、2 笔退款，12 款菜品逐项对账 | 期初 483 份，售出 21 份，剩余 **462 份** |
+| 沙箱 → MySQL | 重放相同时间范围，检查重复记账 | 首次新增 **6** 笔，再次新增 **0** 笔 |
+| MySQL → FastAPI | 连续查询收款、净收款、退款、订单、销量、库存和更新时间 | [规则问答 **8/8**](scripts/accept_square_qa.py) |
+| 离线模拟 · 31 天 | 3,720 笔支付、310 笔退款整批重放 | [逐日汇总一致，日期追问 **31/31**](tests/test_square_evaluation.py) |
+
+[逐笔对账与复现步骤](docs/square-sandbox.md) · [增量同步](app/services/square_ledger.py) · [故障恢复测试](tests/test_square_incremental.py)
+
+沙箱交易使用测试卡。31 轮包含首问和 30 次日期切换，仅代表这组脚本。Square 的可选 Dify 指标识别通过了模拟响应测试，真实模型联调结果待补充。
+
 ### 首次盲测、真实 Dify 与预测回测
 
 | 业务问题 | 实测结果 | 核对依据 |
@@ -137,7 +152,7 @@
 
 ### 工程回归
 
-本次通过 **445 项 Python 检查与 22 项前端测试**。过往通过的[两条桌面业务流程](scripts/desktop_journey.cjs)本轮未重新验收。这些检查与问答场景有重叠，单独计数。覆盖[故障降级](tests/test_resilience.py)、[账号权限](tests/test_permissions.py)、[连续业务操作](tests/test_desktop_journey.py)等。
+本轮通过 **80 项 Square 与相关回归测试**，并通过 Chrome 桌面端 Square 问答流程。此前版本曾通过 **445 项 Python 检查与 22 项前端测试**，以及[两条桌面业务流程](scripts/desktop_journey.cjs)。两轮有重叠，不累加。这些检查与问答场景有重叠，单独计数。覆盖[故障降级](tests/test_resilience.py)、[账号权限](tests/test_permissions.py)、[连续业务操作](tests/test_desktop_journey.py)等。
 
 ### 响应速度怎么测
 

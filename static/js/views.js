@@ -262,6 +262,7 @@ Views.qa = {
       <div class="panel chat-panel">
         <div class="workflow-bar"><h2 id="task-title"></h2>
           <button id="toggle-board" class="chip" aria-controls="live-board" aria-expanded="false">看销售与库存</button>
+          <button id="square-open" class="chip" aria-haspopup="dialog" hidden>Square 沙箱 · USD</button>
           <button id="show-context" class="chip" aria-haspopup="dialog">${ICON.search} 更多选项</button>
           <div id="qa-tools" hidden><button class="chip" data-insights>使用效果</button><button class="chip" data-history>建议记录</button>
             <button class="chip" data-notices>企微通知</button>
@@ -310,6 +311,7 @@ Views.qa = {
     const sendBtn = $("#qa-send");
     const engine = $("#qa-engine");
     const boardButton = $("#toggle-board");
+    bindSquareQA(root, $("#square-open"));
     function showBoard(open) {
       $(".chat-panel",root).classList.toggle("show-board", open);
       boardButton.setAttribute("aria-expanded",String(open));

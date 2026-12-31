@@ -3,6 +3,12 @@ from __future__ import annotations
 
 from .. import monitoring
 import json
+from hashlib import sha256
+from pydantic import BaseModel, Field
+from sqlalchemy import select
+from ..config import settings
+from ..services import square_qa
+from ..services.square_ledger import Progress
 from datetime import datetime
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -20,6 +26,47 @@ from ..services import qa as qa_service
 from ..services.export import MEDIA_CSV, MEDIA_MD, attachment_response, csv_bytes, markdown_table
 
 router = APIRouter(prefix="/api/qa", tags=["qa"])
+
+
+class SquareQuestion(BaseModel):
+    use_dify: bool = Field(default=False, strict=True)
+    location_id: str = Field(pattern=r"^[a-zA-Z0-9]{1,64}$")
+    session_id: str = Field(min_length=1, max_length=64)
+    query: str = Field(min_length=1, max_length=300)
+
+
+def square_locations(request, db):
+    user = db.info.get("account")
+    if not settings.auth_enabled:
+        if not request.client or request.client.host not in ("127.0.0.1", "::1"):
+            return []
+    elif not user:
+        return []
+    elif user.role != "admin":
+        binding = f"{user.username}:{user.role}:{user.scope_value}"
+        allowed = settings.square_qa_grants.get(binding, [])
+        return sorted(set(allowed).intersection(db.scalars(select(Progress.location))))
+    return list(db.scalars(select(Progress.location).order_by(Progress.location)))
+
+
+@router.get("/square")
+def square_options(request: Request, response: Response, db: Session = Depends(get_db)):
+    response.headers["Cache-Control"] = "no-store"
+    return {"locations": square_locations(request, db)}
+
+
+@router.post("/square")
+def square_ask(payload: SquareQuestion, request: Request, response: Response, db: Session = Depends(get_db)):
+    response.headers["Cache-Control"] = "no-store"
+    loc = payload.location_id
+    if loc not in square_locations(request, db):
+        raise HTTPException(403, "无权访问该 Square 门店或门店尚未同步")
+    sid = auth.session_key(db, payload.session_id)
+    context = sha256(json.dumps([loc, sid]).encode()).hexdigest()
+    try:
+        return square_qa.answer(db, loc, payload.query, "qa:square:" + context, use_dify=payload.use_dify)
+    except LookupError:
+        raise HTTPException(409, "Square 同步数据不完整，请重新同步") from None
 
 
 def _events(first, steps, sid):

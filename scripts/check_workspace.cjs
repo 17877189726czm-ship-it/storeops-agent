@@ -7,6 +7,7 @@ const monitorTest = process.argv.includes("--monitor");
 const recoveryTest = process.argv.includes("--recovery");
 const permissionsTest = process.argv.includes("--permissions");
 const journeyTest = process.argv.includes("--journey");
+const squareTest = process.argv.includes("--square");
 const testPassword = (monitorTest || recoveryTest || permissionsTest || journeyTest) ? require("node:crypto").randomBytes(20).toString("hex") : "";
 const worker = spawn(process.env.STOREOPS_PYTHON || "python", ["-u","-c",`
 import sys, json, base64, runpy, contextlib
@@ -15,8 +16,12 @@ with contextlib.redirect_stdout(sys.stderr):
     runpy.run_path("tests/conftest.py")
     from fastapi.testclient import TestClient
     from app.main import app
-    with TestClient(app) as client:
+    with TestClient(app, client=("127.0.0.1", 4400) if ${squareTest ? "True" : "False"} else ("testclient", 50000)) as client:
         import os
+        if ${squareTest ? "True" : "False"}:
+            from app.database import SessionLocal
+            with SessionLocal() as db:
+                runpy.run_path("tests/test_square_qa.py")["seed_qa"](db, "LSANDBOXTEST")
         if os.environ.get("STOREOPS_MONITOR_TEST"):
             from app.auth import provision
             from app.config import settings
@@ -76,6 +81,25 @@ async function check(browser){
     }
     await route.fulfill({status,contentType,body:Buffer.from(body,"base64")});
   });
+  if(squareTest){
+    page.setDefaultTimeout(12000);
+    await page.goto("http://store.test/#qa",{timeout:60000});
+    await page.fill("#qa-input","原来的问题");
+    await page.click("#square-open");
+    for (const [label,value] of [["最近收款","144.79"],["净收款","124.82"],["已退金额","19.97"],
+      ["订单数","6 笔"],["销量","21 份"],["当前库存","462 份"]]) {
+      await page.locator("#square-qa").getByRole("button",{name:label,exact:true}).click();
+      await page.locator("#square-qa .sq-answer").filter({hasText:value}).first().waitFor();
+    }
+    assert.equal(await page.locator(".sq-meta").count(),6);
+    await page.click("#square-qa [data-clear]");
+    assert.equal(await page.locator(".sq-answer").count(),0);
+    await page.click("#square-qa [data-close]");
+    assert.equal(await page.inputValue("#qa-input"),"原来的问题");
+    assert.deepEqual(errors,[]);
+    console.log("Square desktop PASS");
+    return;
+  }
   if(journeyTest){
     await require("./desktop_journey.cjs")(page,testPassword);
     assert.deepEqual(errors,[]);

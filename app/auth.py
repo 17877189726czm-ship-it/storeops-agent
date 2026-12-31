@@ -18,6 +18,7 @@ from .schemas import Scope
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
 READ = {
+    "/api/qa/square",
     "/api/diagnosis/followups",
     "/api/meta", "/api/stores", "/api/stores/{store_id}", "/api/overview", "/api/live",
     "/api/knowledge/docs", "/api/knowledge/docs/{doc_id}", "/api/knowledge/search",
@@ -32,6 +33,7 @@ READ = {
     "/api/workflows/chatflow/notices",
 }
 WRITE = {
+    "/api/qa/square",
     "/api/diagnosis/followups",
     "/api/qa/ask", "/api/qa/sessions/{session_id}/reset", "/api/qa/logs/{log_id}/feedback",
     "/api/qa/export", "/api/workflows/run", "/api/diagnosis/run", "/api/schedule/advice",

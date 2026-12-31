@@ -5,7 +5,9 @@ from pydantic import BaseModel, Field
 from ..sync_models import SyncPlan
 from ..services.sync_plan import timing
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from ..services.square_snapshot import SquareSnapshot
+from ..services.square_ledger import report as square_report
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
@@ -16,6 +18,27 @@ from ..services.sync import SourceClient, SyncRequest, run_sync, serialize
 from ..sync_models import Checkpoint, SyncError, Task
 
 router = APIRouter(prefix="/api/sync",tags=["sync"])
+
+
+@router.get("/square/{location_id}/{batch_id}")
+def square_batch(location_id: str, batch_id: str, request: Request, response: Response,
+                 db: Session = Depends(get_db)):
+    """Only sandbox batch data. With authentication enabled this route is admin-only."""
+    if settings.auth_enabled:
+        if getattr(db.info.get("account"), "role", None) != "admin":
+            raise HTTPException(403, "仅管理员可查看沙箱批次")
+    elif not request.client or request.client.host not in ("127.0.0.1", "::1"):
+        raise HTTPException(403, "未开启登录时仅限本机核对沙箱数据")
+    response.headers["Cache-Control"] = "no-store"
+    if batch_id == "ledger":
+        data = square_report(db, location_id)
+        if data is None:
+            raise HTTPException(404, "尚未同步该门店的交易流水")
+        return data
+    row = db.get(SquareSnapshot, (location_id, batch_id))
+    if not row or (row.location_id, row.batch_id) != (location_id, batch_id):
+        raise HTTPException(404, "未找到 Square 沙箱批次，请检查同步状态")
+    return row.payload
 
 
 @router.get("/status")

@@ -56,6 +56,7 @@ class Settings(BaseSettings):
     redis_url: str = Field(default="", repr=False, exclude=True)
     redis_max_connections: int = Field(32, ge=1, le=512)
     auth_enabled: bool = False
+    square_qa_grants: dict[str, list[str]] = Field(default_factory=dict, repr=False, exclude=True)
     auth_session_minutes: int = Field(480, ge=1, le=1440)
     cache_namespace: str = Field("storeops", pattern=r"^[a-zA-Z0-9_-]{1,48}$")
     cache_ttl_seconds: int = 120
