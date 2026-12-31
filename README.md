@@ -17,11 +17,12 @@
 | Square 官方沙箱 | 6 笔订单、6 笔支付、2 笔退款，12 款菜品逐项对账 | 期初 483 份，售出 21 份，剩余 **462 份** |
 | 沙箱 → MySQL | 重放相同时间范围，检查重复记账 | 首次新增 **6** 笔，再次新增 **0** 笔 |
 | MySQL → FastAPI | 连续查询收款、净收款、退款、订单、销量、库存和更新时间 | [规则问答 **8/8**](scripts/accept_square_qa.py) |
+| Square 数据 + Dify | 同一组 8 轮问答全部通过，更新时间由本地查询 | [Dify 有效参与 **7/7**，降级 **0** 次，耗时中位数 **3.54 秒**](docs/square-sandbox.md#square-与-dify-逐轮实测) |
 | 离线模拟 · 31 天 | 3,720 笔支付、310 笔退款整批重放 | [逐日汇总一致，日期追问 **31/31**](tests/test_square_evaluation.py) |
 
 [逐笔对账与复现步骤](docs/square-sandbox.md) · [增量同步](app/services/square_ledger.py) · [故障恢复测试](tests/test_square_incremental.py)
 
-沙箱交易使用测试卡。31 轮包含首问和 30 次日期切换，仅代表这组脚本。Square 的可选 Dify 指标识别通过了模拟响应测试，真实模型联调结果待补充。
+沙箱交易使用测试卡。31 轮包含首问和 30 次日期切换，仅代表这组脚本。Dify 选择指标与解读方式，后端根据 MySQL 记录核算金额。耗时统计只包含 7 轮 Dify 参与的请求。
 
 ### 首次盲测、真实 Dify 与预测回测
 
